@@ -1,9 +1,24 @@
-FROM python:3.12.16-slim-trixie@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+# syntax=docker/dockerfile:1.7
+FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS native
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+ && apt-get install -y --no-install-recommends build-essential ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN python - <<'FETCH'
+import hashlib,urllib.request
+url='https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz'
+data=urllib.request.urlopen(url).read()
+assert hashlib.sha3_256(data).hexdigest()=='b6ced585c750916b1052667239a12c25a7ff34e7f06e1e6e01ecb0427657d9c4'
+open('/tmp/sqlite.tar.gz','wb').write(data)
+FETCH
+RUN mkdir /tmp/sqlite && tar -xzf /tmp/sqlite.tar.gz -C /tmp/sqlite --strip-components=1 \
+ && cd /tmp/sqlite && ./configure --prefix=/usr/local --enable-fts5 --enable-session \
+ && make -j4 && make install && ldconfig && rm -rf /tmp/sqlite /tmp/sqlite.tar.gz
+ENV LD_LIBRARY_PATH=/usr/local/lib
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Keep the same Debian release and apply available stable security updates.
+# Apply available Debian security updates while keeping the Python/runtime constraints unchanged.
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
@@ -46,14 +61,29 @@ COPY shared/ shared/
 COPY rag/ rag/
 COPY minutes/ minutes/
 
-# root 가 아닌 사용자로 실행. 서버 경로는 파일을 쓰지 않는다
-RUN useradd --uid 10001 --create-home app
-USER 10001
 
-# 비밀키와 설정은 이미지에 넣지 않고 실행할 때 환경변수로 받는다
-# RAG 는 RAG_DATABASE_URL 이 있을 때만 켜진다. 처음 배포 전에 같은 이미지로 python -m rag.migrate 를 한 번 돌린다
-# 회의록 초안은 MINUTES_DATABASE_URL 이 있을 때만 켜진다. 마찬가지로 python -m minutes.migrate 를 한 번 돌린다
+
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS runtime-builder
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
+    libssl3t64 libbz2-1.0 libffi8 libgcc-s1 libgomp1 libstdc++6 zlib1g liblzma5 \
+    libdb5.3t64 libgdbm6t64 libgdbm-compat4t64 libcrypt1 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=native /usr/local/ /usr/local/
+ENV PATH=/usr/local/bin:$PATH LD_LIBRARY_PATH=/usr/local/lib
+COPY collect_runtime.py /tmp/collect_runtime.py
+RUN python /tmp/collect_runtime.py
+
+FROM scratch
+COPY --from=runtime-builder /runtime/ /
+COPY --from=runtime-builder /usr/local/ /usr/local/
+COPY --from=native /app/ /app/
+ENV PATH=/usr/local/bin:/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    LD_LIBRARY_PATH=/usr/local/lib HOME=/tmp SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+WORKDIR /app
+USER 10001:10001
+COPY --from=native /models/ /models/
+ENV HF_HUB_CACHE=/models HF_HUB_OFFLINE=1
 EXPOSE 8000
-# RAG 를 켜면 시작할 때 모델을 불러오므로 start-period 를 둔다
-HEALTHCHECK --interval=30s --timeout=3s --start-period=60s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" || exit 1
+HEALTHCHECK --interval=30s --timeout=3s --start-period=60s CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=2)"]
 CMD ["uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "8000"]

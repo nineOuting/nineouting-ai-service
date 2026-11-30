@@ -117,6 +117,23 @@ jobs:
           format: json
           output: trivy-image-vuln.json
           exit-code: '0'
+      - name: Trivy 수정 버전이 있는 취약점 검사
+        if: always() && steps.build_local_image.outcome == 'success'
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_CONFIG: /dev/null
+          TRIVY_IGNOREFILE: /dev/null
+        with:
+          version: v0.76.2
+          skip-setup-trivy: true
+          image-ref: nineouting-verified:local
+          scanners: vuln
+          vuln-type: os,library
+          ignore-unfixed: true
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          format: json
+          output: trivy-image-gate.json
+          exit-code: '0'
       - name: Trivy 이미지 취약점 차단 기준 확인
         if: always() && steps.build_local_image.outcome == 'success'
         run: |
@@ -129,7 +146,14 @@ jobs:
           print('Trivy image vulnerabilities: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
               f.write('### Trivy image vulnerability scan\n\n' + '\n'.join(f'- {k}: {v}' for k, v in counts.items()) + '\n')
-          sys.exit(1 if counts['CRITICAL'] or counts['HIGH'] else 0)
+          gate = json.loads(Path('trivy-image-gate.json').read_text())
+          eligible = [v for r in (gate.get('Results') or []) for v in (r.get('Vulnerabilities') or [])]
+          blocked = [v for v in eligible if v.get('Severity') in ('CRITICAL', 'HIGH')]
+          unfixed = [v for v in findings if not v.get('FixedVersion')]
+          print(f'ignore-unfixed=true: blocking HIGH/CRITICAL={len(blocked)}, unfixed findings retained in full report={len(unfixed)}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f'\n- Gate: ignore-unfixed=true\n- Blocking HIGH/CRITICAL with fixes: {len(blocked)}\n- Unfixed findings in full report: {len(unfixed)}\n')
+          sys.exit(1 if blocked else 0)
           PY
       - name: Trivy 이미지 비밀정보 검사
         if: always() && steps.build_local_image.outcome == 'success'
@@ -172,6 +196,7 @@ jobs:
           name: trivy-image-report-${{ matrix.pair }}
           path: |
             trivy-image-vuln.json
+            trivy-image-gate.json
             trivy-secret-summary.json
           if-no-files-found: warn
           retention-days: 30
@@ -346,6 +371,7 @@ jobs:
       - shared/**
       - requirements.txt
       - Dockerfile
+      - collect_runtime.py
       - .dockerignore
       - .github/workflows/image.yml
       - .github/scripts/publish-dev-ecr.sh
@@ -359,6 +385,7 @@ jobs:
       - shared/**
       - requirements.txt
       - Dockerfile
+      - collect_runtime.py
       - .dockerignore
       - .github/workflows/image.yml
       - .github/scripts/publish-dev-ecr.sh

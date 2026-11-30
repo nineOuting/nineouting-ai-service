@@ -10,9 +10,12 @@ data=urllib.request.urlopen(url).read()
 assert hashlib.sha3_256(data).hexdigest()=='b6ced585c750916b1052667239a12c25a7ff34e7f06e1e6e01ecb0427657d9c4'
 open('/tmp/sqlite.tar.gz','wb').write(data)
 FETCH
-RUN mkdir /tmp/sqlite && tar -xzf /tmp/sqlite.tar.gz -C /tmp/sqlite --strip-components=1 \
- && cd /tmp/sqlite && ./configure --prefix=/usr/local --enable-fts5 --enable-session \
- && make -j4 && make install && ldconfig && rm -rf /tmp/sqlite /tmp/sqlite.tar.gz
+RUN mkdir /tmp/sqlite && tar -xzf /tmp/sqlite.tar.gz -C /tmp/sqlite --strip-components=1
+WORKDIR /tmp/sqlite
+RUN ./configure --prefix=/usr/local --enable-fts5 --enable-session \
+ && make -j4 && make install && ldconfig
+WORKDIR /
+RUN rm -rf /tmp/sqlite /tmp/sqlite.tar.gz
 ENV LD_LIBRARY_PATH=/usr/local/lib
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -71,6 +74,9 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=native /usr/local/ /usr/local/
 ENV PATH=/usr/local/bin:$PATH LD_LIBRARY_PATH=/usr/local/lib
+# Package installation belongs to the build stage, not the service runtime.
+RUN python -m pip uninstall --yes pip \
+ && python -c "import pathlib, shutil, sysconfig; shutil.rmtree(pathlib.Path(sysconfig.get_path('stdlib')) / 'ensurepip')"
 COPY collect_runtime.py /tmp/collect_runtime.py
 RUN python /tmp/collect_runtime.py
 

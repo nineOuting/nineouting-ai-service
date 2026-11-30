@@ -1,7 +1,12 @@
-FROM python:3.12-slim
+FROM python:3.12.16-slim-trixie@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
+
+# Keep the same Debian release and apply available stable security updates.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -23,6 +28,10 @@ RUN pip install --no-cache-dir -r minutes/requirements.txt
 # 2-2) RAG·회의록 초안 공용 코드(shared/) 의존성. AI 호출용 openai
 COPY shared/requirements.txt shared/requirements.txt
 RUN pip install --no-cache-dir -r shared/requirements.txt
+
+# Patch packaging tools retained by Python dependencies; model/runtime versions stay unchanged.
+RUN python -m pip install --no-cache-dir --upgrade \
+    setuptools==84.2.1 wheel==0.48.0 jaraco.context==6.1.2
 
 # 3) 임베딩 모델. revision 고정으로 받고 sha256 을 확인한다. 실행 사용자가 바뀌어도 같은 곳을 찾도록 /models 로 고정
 ENV HF_HUB_CACHE=/models

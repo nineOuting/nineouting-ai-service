@@ -27,7 +27,7 @@ def user(title, content=MEMO, type_="text"):
 
 def test_v06_요청은_결과도_v06_모양_그대로():
     result = make_draft(load_request(), ScriptLLM(GOOD))
-    assert set(result) == {"requestId", "status", "sections", "unplaced", "unplacedLines"}
+    assert set(result) == {"requestId", "status", "sections", "unplaced", "unplacedLines", "corrections"}  # 교정 목록은 양식 모양과 무관 (5.11)
     assert all(set(s) == {"title", "content", "evidence"} for s in result["sections"])
 
 

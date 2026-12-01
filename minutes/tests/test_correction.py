@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from minutes.correction import (CORRECTION_KIND, agenda_text, apply, build_user, check_fix, correct, has_source,
-                                read_fixes, similarity, source_text)
+from minutes.correction import (CORRECTION_KIND, MAX_SENT, MAX_TERM, Correction, agenda_text, apply, build_user,
+                                check_fix, correct, has_source, read_fixes, similarity, source_text, to_send)
 from minutes.draft import SUCCEEDED, make_draft
 from minutes.materials import build_materials
 from minutes.placement import load_prompt
@@ -277,6 +277,89 @@ def test_교정이_실패하면_로그에_오류_코드를_남긴다(body, mater
     caplog.set_level(logging.INFO, logger="minutes.draft")
     make_draft(body, ScriptLLM(answer(materials), corrections=[LLMTimeout("t"), LLMTimeout("t")]))
     assert "correction_error=LLM_TIMEOUT" in caplog.text and "초안 완료" in caplog.text
+
+
+# ---- 교정 목록 (명세 5.11, SCRUM-474)
+
+def pair(heard, fixed, guessed=False, reading=None, respelled=False):
+    return {"heard": heard, "fixed": fixed, "reading": reading, "respelled": respelled, "guessed": guessed}
+
+
+def test_교정은_통과한_쌍을_목록으로_남긴다(materials, body):
+    reply = {"fixes": RIGHT["fixes"] + [{"wrong": "젠킨수", "right": "젠킨스"},       # 짐작
+                                        {"wrong": "다섯 개", "right": "여섯 개"},     # 수 낱말 → 버림
+                                        {"wrong": "알고 시디", "right": "ArgoCD", "reading": "아르고 시디"}]}
+    c = correct(materials, body["agendas"], body["summary"], ScriptLLM(corrections=[reply]), 60.0)
+    assert list(c.pairs) == [pair("쿠버내티스", "쿠버네티스"), pair("프로메테오스", "프로메테우스"), pair("그라파냐", "그라파나"),
+                             pair("젠킨수", "젠킨스", guessed=True), pair("알고 시디", "ArgoCD", reading="아르고 시디")]
+    assert (c.applied, c.guessed) == (5, 1)
+
+
+def test_한글_표기에는_AI가_낸_읽는_소리를_넣지_않는다(materials, body):
+    reply = {"fixes": [{"wrong": "쿠버내티스", "right": "쿠버네티스", "reading": "쿠버네티스"}]}
+    c = correct(materials, body["agendas"], body["summary"], ScriptLLM(corrections=[reply]), 60.0)
+    assert c.pairs == (pair("쿠버내티스", "쿠버네티스"),)
+
+
+def test_표기만_맞춘_쌍도_목록에_표시한다(materials, body):
+    body["agendas"][0]["title"] += " (AWS)"
+    target = materials[0]
+    materials = [target.__class__(**{**target.__dict__, "text": target.text + " 에이더블유에스 계정"}), *materials[1:]]
+    reply = {"fixes": [{"wrong": "에이더블유에스", "right": "AWS", "reading": "에이더블유에스"}]}
+    c = correct(materials, body["agendas"], body["summary"], ScriptLLM(corrections=[reply]), 60.0)
+    assert to_send(c) == [pair("에이더블유에스", "AWS", reading="에이더블유에스", respelled=True)]
+
+
+def test_보내는_목록에서_짐작한_쌍과_같은_쌍과_긴_쌍은_뺀다():
+    long = "가" * (MAX_TERM + 1)
+    c = Correction([], pairs=(pair("테로폰", "Terraform", reading="테라폼"), pair("젠킨수", "젠킨스", guessed=True),
+                              pair("테로폰", "Terraform", reading="테라폼"), pair(long, "나다"), pair("가나", long),
+                              pair("가" * MAX_TERM, "나다")))
+    assert to_send(c) == [pair("테로폰", "Terraform", reading="테라폼"), pair("가" * MAX_TERM, "나다")]
+
+
+def test_보내는_목록은_상한까지만():
+    c = Correction([], pairs=tuple(pair(f"말{i}", f"글{i}") for i in range(MAX_SENT + 5)))
+    sent = to_send(c)
+    assert len(sent) == MAX_SENT and sent[-1] == pair(f"말{MAX_SENT - 1}", f"글{MAX_SENT - 1}")
+
+
+def test_교정이_실패하면_목록이_비어_있다(materials, body):
+    c = correct(materials, body["agendas"], body["summary"], ScriptLLM(corrections=[LLMError("e"), LLMError("e")]), 60.0)
+    assert c.pairs == () and to_send(c) == []
+
+
+def test_초안_결과에_근거_있는_교정만_목록으로_돌려준다(body, materials, caplog):
+    caplog.set_level(logging.INFO, logger="minutes.draft")
+    reply = {"fixes": RIGHT["fixes"] + [{"wrong": "젠킨수", "right": "젠킨스"}]}
+    result = make_draft(body, ScriptLLM(answer(materials), corrections=[reply]))
+    assert result["status"] == SUCCEEDED
+    assert result["corrections"] == [pair("쿠버내티스", "쿠버네티스"), pair("프로메테오스", "프로메테우스"),
+                                     pair("그라파냐", "그라파나")]
+    assert "guessed=1" in caplog.text and "correction_sent=3" in caplog.text and "젠킨" not in caplog.text
+
+
+@pytest.mark.parametrize("case", ["off", "failed"])
+def test_교정을_끄거나_실패하면_초안_결과의_목록은_비어_있다(body, materials, case):
+    if case == "off":
+        result = make_draft(body, ScriptLLM(answer(materials), corrections=[RIGHT]), correction=False)
+    else:
+        result = make_draft(body, ScriptLLM(answer(materials), corrections=[LLMError("e"), LLMError("e")]))
+    assert result["status"] == SUCCEEDED and result["corrections"] == []
+
+
+def test_다시_배치_결과의_목록은_비어_있다(body, materials):
+    first = make_draft(body, ScriptLLM(answer(materials), corrections=[RIGHT]))
+    assert len(first["corrections"]) == 3
+    again = dict(body, template={"items": TITLES}, previousLines=previous_lines_of(first))
+    llm = ScriptLLM({"placements": [{"m": f"m{i}", "section": 1} for i in range(1, 17)], "unplaced": []})
+    assert make_draft(again, llm)["corrections"] == []
+
+
+def test_AI를_부르지_않는_초안도_목록_칸은_있다(body):
+    body["summary"]["agendas"] = []
+    result = make_draft(body, ScriptLLM())
+    assert result["status"] == SUCCEEDED and result["corrections"] == []
 
 
 # ---- 끄는 설정 (MINUTES_CORRECTION)

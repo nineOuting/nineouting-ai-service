@@ -4,15 +4,16 @@
 > 요청 안의 요약 형식은 회의 끝 요약 명세 `agenda-today-summary-contract.md`(AI-08), 전사 줄(`seq`)의 정의는 `input-contract.md`를 따른다.
 
 - 근거: PRD AI-10 회의록 초안, AI-11 근거·맥락 연결, LLM 공통 규칙(R1~R12), 백엔드 연동 형식 4장·5.1·5.2, RAG 명세
-- 지라: SCRUM-95 (에픽), SCRUM-96 (이 문서), SCRUM-97 (초안 생성), SCRUM-98 (다시 배치), SCRUM-99 (근거·맥락 연결), SCRUM-100 (저장된 회의록 검색 대상 넣기), SCRUM-261 (기록 방식별 글 모양)
+- 지라: SCRUM-95 (에픽), SCRUM-96 (이 문서), SCRUM-97 (초안 생성), SCRUM-98 (다시 배치), SCRUM-99 (근거·맥락 연결), SCRUM-100 (저장된 회의록 검색 대상 넣기), SCRUM-261 (기록 방식별 글 모양), SCRUM-474 (교정 목록)
 
 ## 다음 판에 넣을 것 [구현 전]
 
-2026-11-04 추가. 명세만 정했고 ai-service 코드에는 아직 없다. 백엔드에 전달했고 `transcripts`를 보내는지 답을 기다린다. 보내더라도 당장은 쓰지 않는다 (7.7 끝).
+1번은 2026-11-04 추가. 명세만 정했고 ai-service 코드에는 아직 없다. 백엔드에 전달했고 `transcripts`를 보내는지 답을 기다린다. 보내더라도 당장은 쓰지 않는다 (7.7 끝). 2번은 2026-12-01 구현했다 (SCRUM-474).
 
 | # | 계기 | 바뀐 곳 |
 |---|---|---|
 | 1 | STT가 영어 기술 용어를 잘못 적은 것이 회의록과 검색 대상까지 퍼진다 (예: Terraform → "테로폰") | 요청 `transcripts`를 오인식 교정에 쓴다 (2.1, 5.10, 7.7, 10장) |
+| 2 | STT가 회의 용어(핫워드·단어장)를 회의마다 배우려면 오인식 교정 결과가 목록으로 필요하다. 지금은 교정 결과가 초안 글 안에만 들어간다 (2026-12-01 추가) | 콜백에 `corrections`를 더한다 (3.1, 5.11, 7.7, 11장). 백엔드는 이를 STT 용어 표의 후보로 쓴다 (nineouting-stt `prototype/docs/terms-design.md`) |
 
 ## v0.9 이후 더한 것 (2026-11-26) [ai-service 제안]
 
@@ -252,6 +253,7 @@ X-Request-Id: (요청에서 받았으면 그대로)
 | `sections` | [`Section[]`](#54-section) | 예 | `template.fields`의 순서·이름 그대로. 사용자가 채우는 필드(`aiFill: false`)도 들어 있다 |
 | `unplaced` | [`Source[]`](#56-source) | 예 | 어느 칸에도 넣지 못한 요약 항목. 없으면 빈 목록 [ai-service 제안] |
 | `unplacedLines` | [`PreviousLine[]`](#57-previousline) | 예 | 다시 배치 때 새 양식에 맞는 칸이 없는 기존 줄. 처음 만들기에서는 항상 빈 목록 [ai-service 제안] |
+| `corrections` | [`Correction[]`](#511-correction) | 아니요 | STT 오인식 교정(7.7)에서 통과한 쌍 중 맞는 표기가 요청 안에 있던 것. 교정하지 않았으면 빈 목록. ai-service는 늘 넣지만, 칸이 없으면 빈 목록으로 본다. 백엔드는 STT 용어 학습의 후보로 쓴다 [ai-service 제안] |
 
 예시:
 
@@ -311,7 +313,10 @@ X-Request-Id: (요청에서 받았으면 그대로)
     }
   ],
   "unplaced": [],
-  "unplacedLines": []
+  "unplacedLines": [],
+  "corrections": [
+    {"heard": "테로폰", "fixed": "Terraform", "reading": "테라폼", "respelled": false, "guessed": false}
+  ]
 }
 ```
 
@@ -586,6 +591,33 @@ STT가 백엔드로 보내는 전사 줄(segment)과 같은 모양이다 (`seq`,
 - 확정된 줄만 보낸다. 삭제된 줄(`deleted: true`)이 와도 쓰지 않는다.
 - 줄 순서는 상관없다 (`seq`로 찾는다).
 
+### 5.11 Correction
+
+STT 오인식 교정(7.7)에서 코드 검사를 통과한 `잘못 적힌 말 → 맞는 표기` 쌍 하나. 초안 글에 넣은 교정 표시(`[Terraform]`, `테라폼(STT: 테로폰)`)와 같은 쌍이다. [ai-service 제안]
+
+| 칸 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `heard` | `string` | 예 | 잘못 적힌 말 (한글). 예: `테로폰` |
+| `fixed` | `string` | 예 | 맞는 표기 (한글·영어). 예: `Terraform` |
+| `reading` | `string \| null` | 예 | `fixed`에 영어가 있으면 AI가 낸 한글 읽는 소리 (7.7 1번에서 이미 받는 값). 예: `테라폼`. `fixed`가 한글뿐이면 `null` |
+| `respelled` | `boolean` | 예 | 표기만 맞춘 쌍이면 `true` (읽는 소리가 `heard`와 같음. 예: 에이더블유에스 → AWS, 7.7 표기 맞춤) |
+| `guessed` | `boolean` | 예 | 맞는 표기가 요청 안에 없어 앞뒤 글로 짐작했으면 `true` (7.7 로그의 `guessed`와 같은 기준). 지금은 짐작한 쌍을 보내지 않으므로 늘 `false`다 (아래) |
+
+예시:
+
+```json
+"corrections": [
+  {"heard": "테로폰", "fixed": "Terraform", "reading": "테라폼", "respelled": false, "guessed": false},
+  {"heard": "쿠버내티스", "fixed": "쿠버네티스", "reading": null, "respelled": false, "guessed": false},
+  {"heard": "에이더블유에스", "fixed": "AWS", "reading": "에이더블유에스", "respelled": true, "guessed": false}
+]
+```
+
+- **짐작한 쌍(`guessed: true`)은 보내지 않는다.** 초안 글에는 반영하지만(7.7), 맞는 표기가 틀릴 수 있다. 받는 쪽은 같은 쌍이 회의 두 번에서 나오면 STT 용어로 켜므로 근거 있는 쌍만 넘긴다.
+- 같은 쌍(`heard`+`fixed`)은 한 번만 넣는다. 순서는 의미 없다.
+- 최대 200개. `heard`·`fixed`가 100자를 넘는 쌍은 뺀다 (meeting-service 검사와 같은 값. 잘라 보내지 않는다). 지금 한 번의 교정에서 받는 쌍은 20개까지라 넘을 일은 없다.
+- 받는 쪽(STT 용어 학습)의 쓰임: `reading`이 있으면 발음 = `reading`, 표기 = `fixed`. `null`이면 발음 = `fixed`, 표기 없음. 같은 쌍이 회의 두 번 이상에서 나와야 쓰는 등의 기준은 받는 쪽이 정한다 (nineouting-stt `prototype/docs/terms-design.md`).
+
 ## 6. 오류 코드
 
 | 코드 | 어디로 | 경우 |
@@ -813,6 +845,7 @@ AI가 채우는 표 필드(`type: "table"`, `aiFill: true`)는 열의 **개수**
 - ai-service 배포 설정으로 끌 수 있다 (`MINUTES_CORRECTION=0`). 요약 단계가 오인식을 충분히 잡게 되면 끈다. 끄면 초안 글은 교정 전과 같다
 - 요청·응답 형식은 그대로다. 글 안에 교정 표시가 붙을 뿐이다. 줄 글에는 맞는 표기만 남으므로 RAG에서 잘못 적힌 원래 말로는 찾을 수 없다 (표 칸 값에는 둘 다 남는다)
 - `transcripts`는 지금 쓰지 않는다. 실제 회의(19분)로 재 보니 전사 원문으로 새로 생기는 맞는 표기는 1개였고 AI에 보내는 글은 2배가 됐다 (요약의 「」 인용이 전사에서 옮긴 글이라 전사에도 같은 오인식이 있다). 다른 회의로 다시 잰 뒤 정한다
+- 통과한 쌍 중 맞는 표기가 요청 안에 있던 것은 콜백 `corrections`(5.11)로도 돌려준다 (SCRUM-474). 짐작한 쌍은 초안 글에만 반영하고 목록에는 넣지 않는다. 교정이 꺼져 있거나(`MINUTES_CORRECTION=0`) AI 호출이 실패했거나 다시 배치(8장)이면 빈 목록이다. 로그에는 보낸 쌍 수(`correction_sent`)만 남긴다. AI 호출과 검사는 그대로이고 결과를 목록으로 한 번 더 담을 뿐이다. `heard`는 요약 글에서 찾은 말이라 전사 원문과 띄어쓰기가 다를 수 있다
 
 ### 7.8 문장 다듬기 (SCRUM-218)
 
@@ -956,6 +989,7 @@ ai-service API가 없다. API 2 결과의 줄(`Line`)에 붙은 정보를 백엔
 | **초안 줄 저장** | API 2의 줄마다 근거·표시·출처·초안에서 고쳤는지를 저장할 곳. 지금 minutes-service의 칸은 이름과 글만 저장한다. 이것이 없으면 근거 보여 주기(9장)와 다시 배치(8장)를 할 수 없다 |
 | 회의 끝 요약을 초안 요청에 다시 담기 | 회의가 끝나면 ai-service가 안건 보드로 보내는 `todaySummary`(`final: true`)를 백엔드가 저장하고, 사용자가 점검에서 고친 내용도 그 복사본에 반영한다. 초안을 요청할 때 그 값을 같은 모양 그대로 `summary`에 담는다 (`requestRev`·`final`을 빼거나 `meetingId`를 붙이지 않아도 됨, 5.2). 고친 항목은 `edited`를 켜고, 새로 넣은 항목은 근거 줄을 비우고 `u-` 같은 접두어로 `id`를 붙인다 (5.3). ai-service는 회의 상태를 메모리에만 두어 재시작하면 잃으므로, 회의가 끝난 뒤의 요약과 수정은 백엔드만 가지고 있다. 이렇게 할 수 있는지 |
 | "전사 수정됨" 표시 | 백엔드의 전사 수정 기록으로 표시할 수 있는지 (9장) |
+| 교정 목록 넘기기 | 콜백의 `corrections`(5.11)를 minutes-service가 받아 meeting-service `POST /internal/meetings/{id}/term-corrections`(REQ-227)로 넘긴다. 백엔드 병합됨, ai-service 구현함 (SCRUM-474). 남은 것: `reading`을 발음으로 쓰는지 (지금은 `heard`·`fixed`만 씀) |
 | 원안과 다른 곳 | 10장의 표 |
 | 양식 변경 처리 | 지금은 제목이 같은 칸의 글만 남긴다 (8.4 방식). 뜻이 바뀐 칸까지 다루려면 8장의 다시 배치와 초안 줄 저장이 필요하다. 바꿀 수 있는지 |
 | 콜백 호스트 | 운영 환경에서 콜백을 받는 서버의 호스트와 포트 (3.3) |

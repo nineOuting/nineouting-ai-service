@@ -15,7 +15,8 @@
   - 용어가 근거로 낸 줄 안에 실제로 있어야 한다. STT 불확실 표시 안의 글자이면 안 된다 (잘못 받아쓴 말을 설명하지 않으려는 것).
   - 잘못 받아쓴 용어의 교정 (heardAs): 모델이 맞는 표기(term)와 전사에 적힌 표기(heard)를 함께 내면, term 대신 heard 가 근거 줄에
     (불확실 글자 밖에) 있어야 한다. heard 는 한글, 소리는 회의록 초안 교정(명세 7.7)과 같은 기준(shared/jamo.sounds_alike)으로
-    비슷해야 한다. 영어 term 은 모델이 낸 한글 읽는 소리(reading)로 비교한다. 표기만 다른 쌍(에이더블유에스 → AWS)은 받지 않는다.
+    비슷해야 한다. 영어 term 은 모델이 낸 한글 읽는 소리(reading)로 비교한다. heard 끝에 조사가 붙었고 뗀 쪽이 소리가 더 가까우면 뗀다.
+    표기만 다른 쌍(에이알피유 → ARPU, reading 이 heard 와 같음)은 교정이 아니므로 전사 표기(heard)를 그대로 용어로 받는다 (v1.0 과 같은 모양).
     통과하면 heard 를 aliases 에 넣어 화면이 전사의 그 표기를 칠하게 하고, heardAs·reading 칸으로도 준다 (백엔드가 STT 용어로 쌓는다)
   - confident 가 true 가 아니면 더하지 않는다 (오류로 세지 않는다).
   - 용어는 2~20자 한 줄, 뜻은 한 줄이고 60자 이하이며 「」 인용이 없어야 한다.
@@ -47,7 +48,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from meeting_summary import call_llm, parse_llm_json, mmss, squash, build_input, build_char_stream, TranscriptStore  # noqa: E402
-from shared.jamo import sounds_alike  # noqa: E402  (meeting_summary 가 저장소 루트를 경로에 넣는다)
+from shared.jamo import similarity, sounds_alike  # noqa: E402  (meeting_summary 가 저장소 루트를 경로에 넣는다)
 
 log = logging.getLogger("ai-service.transcript-terms")
 
@@ -67,7 +68,8 @@ SYSTEM_PROMPT = """너는 회의 전사에서 참석자가 낯설어할 만한 �
 4. term이 나온 줄 번호를 evidence에 [[시작, 끝], ...] 형태로 적어. 근거는 1개 이상이어야 해.
 5. meaning은 그 말의 일반적인 뜻을 해요체 한 문장(60자 이내)으로 써. 회의 속 이름, 숫자, 결정을 넣지 마. 선택을 권하거나 편들지 마.
 6. 뜻이 확실하지 않으면 confident를 false로 해.
-7. STT가 용어를 잘못 받아쓴 것 같으면, 소리가 비슷하고 앞뒤 글로 맞는 용어가 분명할 때만 골라. term에는 맞는 표기를, heard에는 전사에 적힌 표기 그대로를 써. term에 영어가 있으면 reading에 한글로 읽는 소리를 써. 맞는 용어가 분명하지 않으면 고르지 마.
+7. STT가 용어를 잘못 받아쓴 것 같으면, 소리가 비슷하고 앞뒤 글로 맞는 용어가 분명할 때만 골라. term에는 맞는 표기를, heard에는 전사에 적힌 표기를 조사 없이 낱말만 써. term에 영어가 있으면 reading에 한글로 읽는 소리를 써. 맞는 용어가 분명하지 않으면 고르지 마.
+8. 약어나 영어를 한글로 맞게 읽어 적은 말(에이알피유, 쿠버네티스)은 잘못 받아쓴 게 아니야. heard 없이 term에 전사 표기 그대로 써.
 
 출력은 JSON만. {"terms": [{"term": "리텐션", "meaning": "앱을 다시 찾는 사용자 비율이에요.", "evidence": [[2, 2]], "confident": true},
 {"term": "Terraform", "heard": "테로폰", "reading": "테라폼", "meaning": "인프라를 코드로 정의해 만드는 도구예요.", "evidence": [[3, 3]], "confident": true}]}"""
@@ -137,6 +139,30 @@ def _find_term(stream, mask, key):
         if ok:
             return pos
         start = pos + 1
+
+
+_PARTICLE = re.compile(r"(?:으로|에서|이랑|로|를|을|이|가|은|는|에|의|도|와|과|랑|만)$")
+
+
+def _drop_particle(heard, sound):
+    """교정의 들린 표기 끝에 붙은 조사를 뗀다 (프로메테오스로 → 프로메테오스). 뗀 쪽이 두 글자 이상이고 맞는 말의 소리에
+    더 가까울 때만 뗀다 (조사처럼 끝나는 말 자체는 그대로: 마이크로 → 마이크로)."""
+    m = _PARTICLE.search(heard)
+    if not m:
+        return heard
+    stripped = heard[:m.start()].rstrip()
+    if len(stripped.replace(" ", "")) < 2 or similarity(stripped, sound) <= similarity(heard, sound):
+        return heard
+    return stripped
+
+
+def _unfix_respelling(it):
+    """표기만 다른 쌍(읽는 소리가 들린 표기와 같음: 에이알피유 → ARPU)은 교정이 아니다. 전사 표기를 용어로 하는 후보로 바꾼다."""
+    heard, reading = it.get("heard"), it.get("reading")
+    if isinstance(heard, str) and isinstance(reading, str) and heard.strip() and _norm(heard) == _norm(reading):
+        it = {k: v for k, v in it.items() if k not in ("heard", "reading")}
+        it["term"] = heard.strip()
+    return it
 
 
 # --------------------------------------------------------------------------------------
@@ -252,6 +278,7 @@ class TranscriptTerms:
         self.errors = 0
         self.err_streak = 0
         self.rejected = 0             # 코드 확인에서 떨어진 후보 수
+        self.rejected_by = {}         # 떨어진 이유별 수 (이유는 정해진 문장이라 회의 내용이 들어가지 않는다)
         self.halted = None
 
     # ---------------- 입력 ----------------
@@ -361,6 +388,7 @@ class TranscriptTerms:
         """후보 하나를 확인한다. 반환: (목록 재료 또는 None, 오류 문자열 또는 None). 오류 없이 None 이면 조용히 건너뛴 것(확신 낮음, 이미 안내함 등)."""
         if not isinstance(it, dict):
             return None, "후보가 객체가 아님"
+        it = _unfix_respelling(it)
         term, meaning, ev = it.get("term"), it.get("meaning"), it.get("evidence")
         if not isinstance(term, str) or not 2 <= len(term.strip()) <= self.cfg.term_max_chars or re.search(r"[\r\n]", term):
             return None, "term 은 한 줄 2~%d자 문자열이어야 함" % self.cfg.term_max_chars
@@ -413,6 +441,7 @@ class TranscriptTerms:
             if not _HANGUL.fullmatch(term):
                 return None, None, "교정한 term 은 한글이나 한글·영어여야 함"
             reading, sound = None, term
+        heard = _drop_particle(heard, sound)
         if not sounds_alike(heard, sound):
             return None, None, "heard 와 고친 표기의 소리가 충분히 비슷하지 않음"
         return heard, reading, None
@@ -457,6 +486,7 @@ class TranscriptTerms:
                 card, err = self._check_term(it, job)
                 if err:
                     self.rejected += 1
+                    self.rejected_by[err] = self.rejected_by.get(err, 0) + 1
                 elif card:
                     term, meaning, ids, heard, reading = card
                     self._add(_norm(term), term, meaning, ORIGIN_AI, ids, aliases=[heard] if heard else (),
@@ -502,7 +532,8 @@ class TranscriptTerms:
                     "fromAi": sum(1 for c in self.items if c["origin"] == ORIGIN_AI),
                     "corrected": sum(1 for c in self.items if c.get("heard_as")),
                     "glossaryTerms": len(self.glossary), "pending": len(self.pending),
-                    "calls": self.calls, "errors": self.errors, "rejected": self.rejected, "halted": self.halted}
+                    "calls": self.calls, "errors": self.errors, "rejected": self.rejected,
+                    "rejectedBy": dict(self.rejected_by), "halted": self.halted}
 
 
 # --------------------------------------------------------------------------------------
@@ -711,13 +742,22 @@ def selftest():
                  dict(term="Terraform", heard="테로폰", reading="terraform"),                          # reading 이 한글 아님
                  dict(term="Terraform", heard="테로폰", reading="앤서블"),                             # 소리가 다름
                  dict(term="예산", heard="일정", line="일정 얘기"),                                      # 소리가 다름
-                 dict(term="AWS", heard="에이더블유에스", reading="에이더블유에스", line="에이더블유에스 계정"),  # 표기만 다름
                  dict(term="다섯 개", heard="여섯 개", line="여섯 개 남음"),                            # 수 낱말
                  dict(term="CI/CD", heard="씨아이씨디", reading="씨아이시디", line="씨아이씨디 붙이자"),   # 영어 term 에 기호
                  dict(term="Terraform", heard="teroform", reading="테라폼", line="teroform 모듈"),     # heard 가 한글 아님
                  dict(term="Terraform", heard=["테로폰"], reading="테라폼")):                          # heard 가 문자열 아님
         w = fix(**case)
         assert terms(w) == [] and w.h.info()["rejected"] == 1, (case, w.h.terms(), w.h.info())
+
+    w = fix("AWS", "에이더블유에스", "에이더블유에스", line="에이더블유에스 계정")      # 표기만 다름: 교정 아님, 전사 표기로 받는다
+    assert w.h.terms()[0]["term"] == "에이더블유에스" and "heardAs" not in w.h.terms()[0] and w.h.info()["rejected"] == 0, w.h.terms()
+    w = fix("ARPU", "에이알피유", "에이알피유", line="에이알피유가 올랐어요")
+    assert terms(w) == ["에이알피유"] and w.h.info()["corrected"] == 0
+    w = fix("프로메테우스", "프로메테오스로", line="프로메테오스로 지표를 모아요")     # 조사를 뗀다
+    assert w.h.terms()[0]["heardAs"] == "프로메테오스" and w.h.terms()[0]["aliases"] == ["프로메테오스"], w.h.terms()
+    assert _drop_particle("마이크로", "마이크로") == "마이크로" and _drop_particle("테로폰을", "테라폼") == "테로폰"
+    w = fix("Terraform", "테로폰", "앤서블")
+    assert w.h.info()["rejectedBy"] == {"heard 와 고친 표기의 소리가 충분히 비슷하지 않음": 1}, w.h.info()
 
     # 11) 한 번에 받는 용어 수 상한, 한 응답 안의 중복
     three = {"terms": [dict(one()["terms"][0], term=t, evidence=[[2, 2]]) for t in ("코호트", "퍼널", "ARPU")]}
@@ -804,7 +844,7 @@ def selftest():
     w = World(GLOSS)
     w.say("리텐션 SECRETWORD 전사")
     assert "SECRETWORD" not in json.dumps(w.h.info(), ensure_ascii=False) and "리텐션" not in json.dumps(w.h.info(), ensure_ascii=False)
-    assert set(w.h.info()) == {"terms", "listed", "fromGlossary", "fromAi", "corrected", "glossaryTerms", "pending", "calls", "errors", "rejected", "halted"}
+    assert set(w.h.info()) == {"terms", "listed", "fromGlossary", "fromAi", "corrected", "glossaryTerms", "pending", "calls", "errors", "rejected", "rejectedBy", "halted"}
 
     # 20) 로그에 전사·안건 제목·용어·뜻이 남지 않는다
     reply1 = one(evidence=[[1, 1]])

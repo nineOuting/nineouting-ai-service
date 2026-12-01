@@ -13,6 +13,11 @@
 
 코드가 확인하는 것 (모델 출력을 믿지 않는다)
   - 용어가 근거로 낸 줄 안에 실제로 있어야 한다. STT 불확실 표시 안의 글자이면 안 된다 (잘못 받아쓴 말을 설명하지 않으려는 것).
+  - 잘못 받아쓴 용어의 교정 (heardAs): 모델이 맞는 표기(term)와 전사에 적힌 표기(heard)를 함께 내면, term 대신 heard 가 근거 줄에
+    (불확실 글자 밖에) 있어야 한다. heard 는 한글, 소리는 회의록 초안 교정(명세 7.7)과 같은 기준(shared/jamo.sounds_alike)으로
+    비슷해야 한다. 영어 term 은 모델이 낸 한글 읽는 소리(reading)로 비교한다. heard 끝에 조사가 붙었고 뗀 쪽이 소리가 더 가까우면 뗀다.
+    표기만 다른 쌍(에이알피유 → ARPU, reading 이 heard 와 같음)은 교정이 아니므로 전사 표기(heard)를 그대로 용어로 받는다 (v1.0 과 같은 모양).
+    통과하면 heard 를 aliases 에 넣어 화면이 전사의 그 표기를 칠하게 하고, heardAs·reading 칸으로도 준다 (백엔드가 STT 용어로 쌓는다)
   - confident 가 true 가 아니면 더하지 않는다 (오류로 세지 않는다).
   - 용어는 2~20자 한 줄, 뜻은 한 줄이고 60자 이하이며 「」 인용이 없어야 한다.
   - 이미 찾은 용어, 용어집에 있는 용어(용어집 길로 처리), 안건 제목에 든 말은 더하지 않는다. 안건이 없으면 제목 검사만 건너뛴다.
@@ -43,6 +48,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from meeting_summary import call_llm, parse_llm_json, mmss, squash, build_input, build_char_stream, TranscriptStore  # noqa: E402
+from shared.jamo import similarity, sounds_alike  # noqa: E402  (meeting_summary 가 저장소 루트를 경로에 넣는다)
 
 log = logging.getLogger("ai-service.transcript-terms")
 
@@ -50,18 +56,23 @@ TASK = "transcript_terms"                 # 토큰 사용량 지표의 ai.task �
 MAX_STREAK = 3                        # 연속 실패가 이만큼이면 모델 호출을 멈춘다
 ORIGIN_GLOSSARY = "GLOSSARY"
 ORIGIN_AI = "AI_EXPLAIN"
+_HANGUL = re.compile(r"[가-힣]+(?: [가-힣]+)*")                    # 교정의 heard·reading: 한글만
+_WRITTEN = re.compile(r"[가-힣A-Za-z]+(?: [가-힣A-Za-z]+)*")       # 영어가 든 교정 term: 한글·영어만
 
 SYSTEM_PROMPT = """너는 회의 전사에서 참석자가 낯설어할 만한 용어를 찾아 한 줄 뜻을 붙이는 도구야. 입력은 STT가 만든 전사 줄이고, 줄마다 [번호 mm:ss]가 붙어 있어.
 
 규칙
 1. 전문용어, 약어, 외래어, 기술·도구·서비스 이름(클라우드 플랫폼, 개발 도구 같은 것)처럼 회의 밖 사람이 모를 수 있는 말만 골라. 일반 단어, 사람 이름, 회사·기관 이름(그 회사를 가리킬 때), 숫자, 날짜는 고르지 마. 일상에서 흔히 쓰는 외래어(미팅, 피드백, 스케줄 같은 것)도 고르지 마.
 2. [이미 안내한 용어]와 [등록된 안건]에 있는 말은 고르지 마.
-3. term은 전사에 나온 표기 그대로 써. 한 번에 최대 3개만, 정말 낯선 말만 골라. 없으면 빈 목록을 내.
+3. term은 전사에 나온 표기 그대로 써(규칙 7만 예외). 한 번에 최대 3개만, 정말 낯선 말만 골라. 없으면 빈 목록을 내.
 4. term이 나온 줄 번호를 evidence에 [[시작, 끝], ...] 형태로 적어. 근거는 1개 이상이어야 해.
 5. meaning은 그 말의 일반적인 뜻을 해요체 한 문장(60자 이내)으로 써. 회의 속 이름, 숫자, 결정을 넣지 마. 선택을 권하거나 편들지 마.
-6. 뜻이 확실하지 않거나 STT가 잘못 받아쓴 말 같으면 confident를 false로 해.
+6. 뜻이 확실하지 않으면 confident를 false로 해.
+7. STT가 용어를 잘못 받아쓴 것 같으면, 소리가 비슷하고 앞뒤 글로 맞는 용어가 분명할 때만 골라. term에는 맞는 표기를, heard에는 전사에 적힌 표기를 조사 없이 낱말만 써. term에 영어가 있으면 reading에 한글로 읽는 소리를 써. 맞는 용어가 분명하지 않으면 고르지 마.
+8. 약어나 영어를 한글로 맞게 읽어 적은 말(에이알피유, 쿠버네티스)은 잘못 받아쓴 게 아니야. heard 없이 term에 전사 표기 그대로 써.
 
-출력은 JSON만. {"terms": [{"term": "리텐션", "meaning": "앱을 다시 찾는 사용자 비율이에요.", "evidence": [[2, 2]], "confident": true}]}"""
+출력은 JSON만. {"terms": [{"term": "리텐션", "meaning": "앱을 다시 찾는 사용자 비율이에요.", "evidence": [[2, 2]], "confident": true},
+{"term": "Terraform", "heard": "테로폰", "reading": "테라폼", "meaning": "인프라를 코드로 정의해 만드는 도구예요.", "evidence": [[3, 3]], "confident": true}]}"""
 
 
 class TermsCfg:
@@ -128,6 +139,30 @@ def _find_term(stream, mask, key):
         if ok:
             return pos
         start = pos + 1
+
+
+_PARTICLE = re.compile(r"(?:으로|에서|이랑|로|를|을|이|가|은|는|에|의|도|와|과|랑|만)$")
+
+
+def _drop_particle(heard, sound):
+    """교정의 들린 표기 끝에 붙은 조사를 뗀다 (프로메테오스로 → 프로메테오스). 뗀 쪽이 두 글자 이상이고 맞는 말의 소리에
+    더 가까울 때만 뗀다 (조사처럼 끝나는 말 자체는 그대로: 마이크로 → 마이크로)."""
+    m = _PARTICLE.search(heard)
+    if not m:
+        return heard
+    stripped = heard[:m.start()].rstrip()
+    if len(stripped.replace(" ", "")) < 2 or similarity(stripped, sound) <= similarity(heard, sound):
+        return heard
+    return stripped
+
+
+def _unfix_respelling(it):
+    """표기만 다른 쌍(읽는 소리가 들린 표기와 같음: 에이알피유 → ARPU)은 교정이 아니다. 전사 표기를 용어로 하는 후보로 바꾼다."""
+    heard, reading = it.get("heard"), it.get("reading")
+    if isinstance(heard, str) and isinstance(reading, str) and heard.strip() and _norm(heard) == _norm(reading):
+        it = {k: v for k, v in it.items() if k not in ("heard", "reading")}
+        it["term"] = heard.strip()
+    return it
 
 
 # --------------------------------------------------------------------------------------
@@ -237,12 +272,13 @@ class TranscriptTerms:
         self.gl_seen = set()          # 용어집 길에서 이미 본 줄 id (용어집 찾기는 모델 길보다 먼저 따로 돌 수 있다)
         self.pending = []             # 용어 후보를 아직 찾지 않은 줄
         self.pending_since = 0        # pending 이 비어 있다가 채워진 음성 시간(ms)
-        self.items = []               # 찾은 용어 전부 (순서대로): {"id","key","term","name","aliases","text","origin","first_seq"}
+        self.items = []               # 찾은 용어 전부 (순서대로): {"id","key","term","name","aliases","text","origin","first_seq","heard_as","reading"}
         self.known = set()            # 목록에 넣은 적 있는 용어 키 (목록에서 빠진 것도 포함)
         self.calls = 0
         self.errors = 0
         self.err_streak = 0
         self.rejected = 0             # 코드 확인에서 떨어진 후보 수
+        self.rejected_by = {}         # 떨어진 이유별 수 (이유는 정해진 문장이라 회의 내용이 들어가지 않는다)
         self.halted = None
 
     # ---------------- 입력 ----------------
@@ -352,6 +388,7 @@ class TranscriptTerms:
         """후보 하나를 확인한다. 반환: (목록 재료 또는 None, 오류 문자열 또는 None). 오류 없이 None 이면 조용히 건너뛴 것(확신 낮음, 이미 안내함 등)."""
         if not isinstance(it, dict):
             return None, "후보가 객체가 아님"
+        it = _unfix_respelling(it)
         term, meaning, ev = it.get("term"), it.get("meaning"), it.get("evidence")
         if not isinstance(term, str) or not 2 <= len(term.strip()) <= self.cfg.term_max_chars or re.search(r"[\r\n]", term):
             return None, "term 은 한 줄 2~%d자 문자열이어야 함" % self.cfg.term_max_chars
@@ -380,9 +417,34 @@ class TranscriptTerms:
         ids = sorted({job["lines"][k - 1]["id"] for a, b in spans for k in range(a, b + 1)})
         pool = [job["lines"][k - 1] for a, b in spans for k in range(a, b + 1)]
         stream, mask = build_char_stream(pool)
-        if _find_term(_lower(stream), mask, key) < 0:
-            return None, "term 이 근거 줄에 없거나 STT 불확실 글자임"
-        return (term.strip(), meaning, ids), None
+        heard, reading, err = self._check_heard(it, term.strip())
+        if err:
+            return None, err
+        if _find_term(_lower(stream), mask, _norm(heard) if heard else key) < 0:
+            return None, ("heard" if heard else "term") + " 이 근거 줄에 없거나 STT 불확실 글자임"
+        return (term.strip(), meaning, ids, heard, reading), None
+
+    def _check_heard(self, it, term):
+        """잘못 받아쓴 용어의 교정 쌍 확인. 반환: (heard, reading, 오류). heard 가 없거나 term 과 같으면 (None, None, None).
+        heard 는 한글(띄어쓰기 포함), term 은 한글 또는 한글·영어. 영어가 든 term 은 한글 reading 이 있어야 하고 소리는 reading 으로 잰다."""
+        heard, reading = it.get("heard"), it.get("reading")
+        if heard is None or (isinstance(heard, str) and (not heard.strip() or _norm(heard) == _norm(term))):
+            return None, None, None
+        if not isinstance(heard, str) or not _HANGUL.fullmatch(heard.strip()) or len(heard.strip()) > self.cfg.term_max_chars:
+            return None, None, "heard 는 한 줄 한글 문자열이어야 함"
+        heard = heard.strip()
+        if re.search(r"[A-Za-z]", term):
+            if not (isinstance(reading, str) and _HANGUL.fullmatch(reading.strip()) and _WRITTEN.fullmatch(term)):
+                return None, None, "영어 term 의 교정에는 한글 reading 이 있어야 함"
+            reading, sound = reading.strip(), reading.strip()
+        else:
+            if not _HANGUL.fullmatch(term):
+                return None, None, "교정한 term 은 한글이나 한글·영어여야 함"
+            reading, sound = None, term
+        heard = _drop_particle(heard, sound)
+        if not sounds_alike(heard, sound):
+            return None, None, "heard 와 고친 표기의 소리가 충분히 비슷하지 않음"
+        return heard, reading, None
 
     def _run_llm(self, job):
         """모델을 부르고 결과를 반영한다. 모델 호출은 락 밖에서 한다. 반환: 부른 횟수."""
@@ -424,9 +486,11 @@ class TranscriptTerms:
                 card, err = self._check_term(it, job)
                 if err:
                     self.rejected += 1
+                    self.rejected_by[err] = self.rejected_by.get(err, 0) + 1
                 elif card:
-                    term, meaning, ids = card
-                    self._add(_norm(term), term, meaning, ORIGIN_AI, ids)
+                    term, meaning, ids, heard, reading = card
+                    self._add(_norm(term), term, meaning, ORIGIN_AI, ids, aliases=[heard] if heard else (),
+                              heard_as=heard, reading=reading)
         return calls
 
     def _fail(self, name):
@@ -438,21 +502,26 @@ class TranscriptTerms:
             log.error("용어 후보 찾기를 멈춤 meeting=%s 연속 실패 %s번", self.c.meeting_id, self.err_streak)
 
     # ---------------- 목록 ----------------
-    def _add(self, key, term, text, origin, evidence, name=None, aliases=()):
-        """락 안에서 부른다. 이미 찾은 용어(목록에서 빠진 것 포함)는 더하지 않는다. name(화면에 보일 이름)·aliases(같은 뜻의 다른 표기)는 용어집 길만 있다."""
+    def _add(self, key, term, text, origin, evidence, name=None, aliases=(), heard_as=None, reading=None):
+        """락 안에서 부른다. 이미 찾은 용어(목록에서 빠진 것 포함)는 더하지 않는다. name(화면에 보일 이름)은 용어집 길만 있다.
+        aliases(같은 뜻의 다른 표기)는 용어집 길, 또는 모델 길의 교정(전사에 적힌 표기 heard_as 하나)에서 온다."""
         if key in self.known:
             return
         self.known.add(key)
         self.items.append({"id": term_id(key), "key": key, "term": term, "text": text, "origin": origin,
-                           "first_seq": min(evidence), "name": name, "aliases": list(aliases)})
-        log.info("용어 추가 meeting=%s origin=%s", self.c.meeting_id, origin)
+                           "first_seq": min(evidence), "name": name, "aliases": list(aliases),
+                           "heard_as": heard_as, "reading": reading})
+        log.info("용어 추가 meeting=%s origin=%s corrected=%d", self.c.meeting_id, origin, int(heard_as is not None))
 
     def terms(self):
         """이 회의에서 지금까지 찾은 용어 전부 (가장 오래된 것부터 max_terms 개까지 남김). 화면이 전사 전체에서 용어를 칠하고
         마우스를 올리면 뜻을 보여 주는 데 쓴다. 매번 새 목록을 만들어 돌려준다."""
         with self.lock:
             return [{"id": c["id"], "term": c["term"], **({"name": c["name"]} if c.get("name") else {}),
-                     "aliases": list(c.get("aliases") or []), "text": c["text"], "origin": c["origin"],
+                     "aliases": list(c.get("aliases") or []),
+                     **({"heardAs": c["heard_as"]} if c.get("heard_as") else {}),
+                     **({"reading": c["reading"]} if c.get("reading") else {}),
+                     "text": c["text"], "origin": c["origin"],
                      "firstSeq": c["first_seq"]} for c in self.items[-self.cfg.max_terms:]]
 
     def info(self):
@@ -461,8 +530,10 @@ class TranscriptTerms:
             return {"terms": len(self.items), "listed": min(len(self.items), self.cfg.max_terms),
                     "fromGlossary": sum(1 for c in self.items if c["origin"] == ORIGIN_GLOSSARY),
                     "fromAi": sum(1 for c in self.items if c["origin"] == ORIGIN_AI),
+                    "corrected": sum(1 for c in self.items if c.get("heard_as")),
                     "glossaryTerms": len(self.glossary), "pending": len(self.pending),
-                    "calls": self.calls, "errors": self.errors, "rejected": self.rejected, "halted": self.halted}
+                    "calls": self.calls, "errors": self.errors, "rejected": self.rejected,
+                    "rejectedBy": dict(self.rejected_by), "halted": self.halted}
 
 
 # --------------------------------------------------------------------------------------
@@ -641,6 +712,53 @@ def selftest():
         assert terms(w) == [tm] and w.h.info()["rejected"] == 0, (tm, w.h.info())
     Glossary([{"term": "가나", "explain": "가" * 60}, {"term": "가" * 20, "explain": "x"}])
 
+    # 10c) 잘못 받아쓴 용어의 교정 (heardAs): 전사 표기가 근거 줄에 있고 소리가 비슷할 때만, 전사 표기를 aliases 로도 준다
+    def fix(term, heard, reading=None, line="테로폰 모듈을 쓰자", **kw):
+        d = {"term": term, "heard": heard, "meaning": "인프라를 코드로 정의해 만드는 도구예요.", "evidence": [[2, 2]], "confident": True}
+        if reading is not None:
+            d["reading"] = reading
+        d.update(kw)
+        w = World(replies=[{"terms": [d]}])
+        w.say("첫 줄", line, "셋째", "넷째")
+        return w
+
+    w = fix("Terraform", "테로폰", "테라폼")
+    assert w.h.terms() == [{"id": term_id("terraform"), "term": "Terraform", "aliases": ["테로폰"], "heardAs": "테로폰",
+                            "reading": "테라폼", "text": "인프라를 코드로 정의해 만드는 도구예요.", "origin": "AI_EXPLAIN",
+                            "firstSeq": 2}], w.h.terms()
+    assert w.h.info()["corrected"] == 1 and w.h.info()["rejected"] == 0
+    w = fix("쿠버네티스", "쿠버내티스", line="쿠버내티스 클러스터")              # 한글 교정: reading 없음
+    t = w.h.terms()[0]
+    assert (t["term"], t["aliases"], t["heardAs"], "reading" in t) == ("쿠버네티스", ["쿠버내티스"], "쿠버내티스", False), t
+    w = fix("쿠버네티스", "쿠버내티스", "쿠버네티스", line="쿠버내티스 클러스터")  # 한글 표기에 붙은 reading 은 버린다
+    assert "reading" not in w.h.terms()[0]
+    w = fix("코호트", "", line="코호트 분석")                                     # 빈 heard 는 교정 아님: 지금처럼 term 을 찾는다
+    assert w.h.terms()[0]["aliases"] == [] and "heardAs" not in w.h.terms()[0]
+    w = fix("코호트", "코호트", line="코호트 분석")                               # term 과 같은 heard 도 교정 아님
+    assert "heardAs" not in w.h.terms()[0]
+    for case in (dict(term="Terraform", heard="테로폰", reading="테라폼", line="첫 줄과 다른 말"),     # heard 가 근거 줄에 없음
+                 dict(term="Terraform", heard="테로폰", reading="테라폼", line="⟨테로폰⟩ 모듈"),        # 불확실 글자 안
+                 dict(term="Terraform", heard="테로폰"),                                               # 영어인데 reading 없음
+                 dict(term="Terraform", heard="테로폰", reading="terraform"),                          # reading 이 한글 아님
+                 dict(term="Terraform", heard="테로폰", reading="앤서블"),                             # 소리가 다름
+                 dict(term="예산", heard="일정", line="일정 얘기"),                                      # 소리가 다름
+                 dict(term="다섯 개", heard="여섯 개", line="여섯 개 남음"),                            # 수 낱말
+                 dict(term="CI/CD", heard="씨아이씨디", reading="씨아이시디", line="씨아이씨디 붙이자"),   # 영어 term 에 기호
+                 dict(term="Terraform", heard="teroform", reading="테라폼", line="teroform 모듈"),     # heard 가 한글 아님
+                 dict(term="Terraform", heard=["테로폰"], reading="테라폼")):                          # heard 가 문자열 아님
+        w = fix(**case)
+        assert terms(w) == [] and w.h.info()["rejected"] == 1, (case, w.h.terms(), w.h.info())
+
+    w = fix("AWS", "에이더블유에스", "에이더블유에스", line="에이더블유에스 계정")      # 표기만 다름: 교정 아님, 전사 표기로 받는다
+    assert w.h.terms()[0]["term"] == "에이더블유에스" and "heardAs" not in w.h.terms()[0] and w.h.info()["rejected"] == 0, w.h.terms()
+    w = fix("ARPU", "에이알피유", "에이알피유", line="에이알피유가 올랐어요")
+    assert terms(w) == ["에이알피유"] and w.h.info()["corrected"] == 0
+    w = fix("프로메테우스", "프로메테오스로", line="프로메테오스로 지표를 모아요")     # 조사를 뗀다
+    assert w.h.terms()[0]["heardAs"] == "프로메테오스" and w.h.terms()[0]["aliases"] == ["프로메테오스"], w.h.terms()
+    assert _drop_particle("마이크로", "마이크로") == "마이크로" and _drop_particle("테로폰을", "테라폼") == "테로폰"
+    w = fix("Terraform", "테로폰", "앤서블")
+    assert w.h.info()["rejectedBy"] == {"heard 와 고친 표기의 소리가 충분히 비슷하지 않음": 1}, w.h.info()
+
     # 11) 한 번에 받는 용어 수 상한, 한 응답 안의 중복
     three = {"terms": [dict(one()["terms"][0], term=t, evidence=[[2, 2]]) for t in ("코호트", "퍼널", "ARPU")]}
     w = World(replies=[three], max_per_call=2)
@@ -726,7 +844,7 @@ def selftest():
     w = World(GLOSS)
     w.say("리텐션 SECRETWORD 전사")
     assert "SECRETWORD" not in json.dumps(w.h.info(), ensure_ascii=False) and "리텐션" not in json.dumps(w.h.info(), ensure_ascii=False)
-    assert set(w.h.info()) == {"terms", "listed", "fromGlossary", "fromAi", "glossaryTerms", "pending", "calls", "errors", "rejected", "halted"}
+    assert set(w.h.info()) == {"terms", "listed", "fromGlossary", "fromAi", "corrected", "glossaryTerms", "pending", "calls", "errors", "rejected", "rejectedBy", "halted"}
 
     # 20) 로그에 전사·안건 제목·용어·뜻이 남지 않는다
     reply1 = one(evidence=[[1, 1]])
@@ -842,7 +960,7 @@ def selftest():
     assert "배포 일정" in seen_prompts[-1], "안건이 생기면 모델 입력에 안건 제목이 들어가야 함"
     assert TermsFeed("t").agendas == [], "분류기가 없으면 안건 없음"
 
-    print("전사 속 용어 자체 시험 통과 (용어집 파일 형식, 용어집 길, 별칭, 영문 경계, 긴 이름 우선, STT 불확실·낮은 확신도·맞장구, 줄 한 번만 보기, 모델 호출 시점, 후보 코드 확인과 경계값, 상한, JSON 재시도, 연속 실패, 호출 상한, 목록 상한·다시 더하지 않음, 안건 없는 회의, 종료, 로그에 내용 없음, 동시 접근, 목록 모양과 이름·별칭, 해시 id, 용어집 먼저 찾기, 용어 전용 줄 저장소)")
+    print("전사 속 용어 자체 시험 통과 (용어집 파일 형식, 용어집 길, 별칭, 영문 경계, 긴 이름 우선, STT 불확실·낮은 확신도·맞장구, 줄 한 번만 보기, 모델 호출 시점, 후보 코드 확인과 경계값, 잘못 받아쓴 용어의 교정(heardAs), 상한, JSON 재시도, 연속 실패, 호출 상한, 목록 상한·다시 더하지 않음, 안건 없는 회의, 종료, 로그에 내용 없음, 동시 접근, 목록 모양과 이름·별칭, 해시 id, 용어집 먼저 찾기, 용어 전용 줄 저장소)")
 
 
 if __name__ == "__main__":

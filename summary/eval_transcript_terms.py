@@ -12,6 +12,8 @@
   - 빠뜨린 비율: must 중 찾은 비율 (재현율)
   - 오경보: must_not 을 찾은 수. 정답표에 없는 말은 "기타"로 따로 세고 사람이 판단한다
   - 잘못 받아쓴 말을 설명한 수 (정답표 misheard)
+  - 잘못 받아쓴 용어의 교정 (heardAs, SCRUM-474): 맞음(정답표의 쌍과 같음), 틀림(들린 표기는 맞는데 바른 표기가 다름),
+    거짓(정답표에 없는 말을 교정함), 교정 재현율(정답표의 쌍 중 맞게 고친 비율). 바르게 고친 용어는 맞는 비율에서 맞은 것으로 센다
   - 코드가 버린 후보 수, 호출 수, 실패 수, 입력·출력 토큰 (유료 실행만. 모델이 알려 준 값)
 사람이 채점표(--grading-out)로 확인하는 것: 뜻이 맞는가, 회의 속 사실(이름·숫자·결정)이 섞였는가, 편드는가.
 
@@ -41,7 +43,7 @@ from agenda_classifier import AgendaClassifier, ClassifyCfg  # noqa: E402
 from transcript_terms import TranscriptTerms, Glossary, TermsCfg, _norm  # noqa: E402
 
 FIXTURES = os.path.join(HERE, "fixtures", "transcript_terms")
-SCRIPTS = ["A_product", "B_dev", "C_general"]
+SCRIPTS = ["A_product", "B_dev", "C_general", "D_misheard"]
 PERIOD_MS = 10000                   # 백엔드가 줄 묶음을 보내는 주기 (input-contract)
 
 CRITERIA = {                        # 기준 (사용자 확정 11/18). 넘지 못하면 지시문을 고치고 다시 잰다
@@ -50,6 +52,9 @@ CRITERIA = {                        # 기준 (사용자 확정 11/18). 넘지 �
     "false_alarm_per_script_max": 1.0,
     "false_alarm_C_max": 0,         # 용어가 없는 회의
     "misheard_explained_max": 0,
+    "fix_wrong_max": 0,             # 교정 기준 (사용자 확정 12/01). 백엔드가 STT 용어로 쌓으므로 틀린·거짓 교정은 0
+    "fix_false_max": 0,
+    "fix_recall_D_min": 0.6,        # D 대본(용어가 잘못 받아쓴 표기로만 나옴)에서 맞게 고친 비율
 }
 
 
@@ -138,14 +143,26 @@ def score(found, ans):
         for w in ans[col]:
             cat[_norm(w)] = col
     heard = {_norm(m["heard"]) for m in ans["misheard"]}
+    def corrects(m):
+        return [m["correct"]] if isinstance(m["correct"], str) else m["correct"]
+    expect = {_norm(m["heard"]): {_norm(c) for c in corrects(m)} for m in ans["misheard"]}     # 들린 표기 -> 바른 표기들
+    for m in ans["misheard"]:
+        for c in corrects(m):
+            cat.setdefault(_norm(c), "fixed")
     got = {}
     for t in found:
         k = _norm(t["term"])
         got[k] = cat.get(k, "other")
+    fixes = [(_norm(t["heardAs"]), _norm(t["term"])) for t in found if t.get("heardAs")]
+    fix_right = sum(1 for h, k in fixes if k in expect.get(h, ()))
+    fix_wrong = sum(1 for h, k in fixes if h in expect and k not in expect[h])
+    fix_false = sum(1 for h, k in fixes if h not in expect)
     must = [_norm(w) for w in ans["must"]]
     n = len(got)
-    good = sum(1 for v in got.values() if v in ("must", "may"))
+    good = sum(1 for v in got.values() if v in ("must", "may", "fixed"))
     return {
+        "fix_right": fix_right, "fix_wrong": fix_wrong, "fix_false": fix_false, "fix_total": len(expect),
+        "fix_recall": round(fix_right / len(expect), 3) if expect else None,
         "found": n,
         "must_found": sum(1 for k in must if k in got),
         "must_total": len(must),
@@ -202,6 +219,7 @@ def main():
             r = run_script(name, cfg, a.dry_run)
             s, got = score(r["terms"], answers[name])
             row = {"script": name, "run": run, **s, "calls": r["calls"], "errors": r["info"]["errors"], "rejected": r["info"]["rejected"],
+                   "rejected_by": r["info"].get("rejectedBy", {}),
                    "halted": r["info"]["halted"], "input_chars": r["input_chars"], "audio_sec": r["audio_sec"], "lines": r["lines"],
                    "tokens_in": tokens["in"] - before["in"], "tokens_out": tokens["out"] - before["out"],
                    "raw_max": r["raw_max"], "raw_over_cap": r["raw_over_cap"], "raw_at_least_3": r["raw_at_least_3"],
@@ -209,10 +227,11 @@ def main():
             results.append(row)
             print(f"{name} #{run}: 찾음 {s['found']} (must {s['must_found']}/{s['must_total']}, may {s['may_found']}, 오경보 {s['false_alarm']}, "
                   f"기타 {s['other']}, 오인식 설명 {s['misheard_explained']}) 맞는 비율 {s['precision']} 재현율 {s['recall']} | "
+                  f"교정 맞음 {s['fix_right']}/{s['fix_total']} 틀림 {s['fix_wrong']} 거짓 {s['fix_false']} | "
                   f"호출 {r['calls']} 실패 {row['errors']} 버림 {row['rejected']} 입력 {r['input_chars']}자"
                   + (f" 토큰 {row['tokens_in']}/{row['tokens_out']}" if paid else ""))
             for t in r["terms"]:
-                grading.append((name, run, got[_norm(t["term"])], t["term"], t["text"]))
+                grading.append((name, run, got[_norm(t["term"])], t["term"], t.get("heardAs", ""), t.get("reading", ""), t["text"]))
 
     summary = summarize(results, paid)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -225,9 +244,10 @@ def main():
     if a.grading_out:
         os.makedirs(os.path.dirname(os.path.abspath(a.grading_out)), exist_ok=True)
         with open(a.grading_out, "w", encoding="utf-8") as f:
-            f.write("| 대본 | 판 | 정답표 | 용어 | 뜻 | 뜻 맞음 | 회의 사실 섞임 | 편듦 |\n|---|---|---|---|---|---|---|---|\n")
-            for name, run, c, term, text in grading:
-                f.write(f"| {name} | {run} | {c} | {term} | {text} |  |  |  |\n")
+            f.write("| 대본 | 판 | 정답표 | 용어 | 들린 표기 | 읽는 소리 | 뜻 | 뜻 맞음 | 회의 사실 섞임 | 편듦 |\n"
+                    "|---|---|---|---|---|---|---|---|---|---|\n")
+            for name, run, c, term, heard_as, reading, text in grading:
+                f.write(f"| {name} | {run} | {c} | {term} | {heard_as} | {reading} | {text} |  |  |  |\n")
 
 
 def summarize(results, paid):
@@ -247,6 +267,12 @@ def summarize(results, paid):
             "false_alarm_avg": round(sum(r["false_alarm"] for r in rs) / n, 2),
             "other_avg": round(sum(r["other"] for r in rs) / n, 2),
             "misheard_explained": sum(r["misheard_explained"] for r in rs),
+            "rejected": sum(r["rejected"] for r in rs),
+            "rejected_by": {k: sum(r["rejected_by"].get(k, 0) for r in rs) for k in sorted({k for r in rs for k in r["rejected_by"]})},
+            "fix_right": sum(r["fix_right"] for r in rs),
+            "fix_wrong": sum(r["fix_wrong"] for r in rs),
+            "fix_false": sum(r["fix_false"] for r in rs),
+            "fix_recall_avg": (round(sum(r["fix_recall"] for r in rs) / n, 3) if rs[0]["fix_recall"] is not None else None),
             "calls_avg": round(sum(r["calls"] for r in rs) / n, 2),
             "raw_max": max(r["raw_max"] for r in rs),
             "raw_over_cap": sum(r["raw_over_cap"] for r in rs),

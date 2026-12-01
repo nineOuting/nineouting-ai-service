@@ -17,10 +17,8 @@
                             맞게 들은 쪽이 오히려 불확실해 보였다. 안건에 없는 영어로는 바꾸지 않는다 (피피티 → PPT 막힘)
                     글자    wrong·reading 은 한글(띄어쓰기 포함)만, right 는 한글·영어·띄어쓰기만. 두 글자 이상, 서로 다르고
                             한쪽이 다른 쪽을 품지 않는다, 숫자·수 낱말이 없다
-                    소리    자모로 풀어 비교한 비슷함이 글자 수가 같으면 MIN_SIMILARITY, 다르면(MAX_LENGTH_GAP 자까지)
-                            MIN_SIMILARITY_GAP 이상 (뜻을 바꾸는 교정을 막는다). STT 는 글자 수를 바꿔 적기도 한다
-                            (실제 회의: 「기능면 시선」 ← 기능 명세). 글자 수가 다르면 뜻이 다른 말이 끼기 쉬워 기준을 높인다
-                            (요고사항 문서 / 요구사항 0.57, 백앤드 서버 / 백엔드 0.58 은 막고 기능면 시선 / 기능 명세 0.62 는 받음)
+                    소리    자모로 풀어 비교한 비슷함이 기준 이상 (뜻을 바꾸는 교정을 막는다). 기준과 숫자 검사는
+                            shared/jamo.py 의 sounds_alike. 전사 속 용어의 교정(heardAs)도 같은 기준을 쓴다
   반영              사람이 고치지 않은 재료의 글에서 wrong 을 "[right]" 로 바꾼다 (SCRUM-218: 대괄호는 전사문 그대로가 아니라
                     AI 가 바로잡은 말이라는 표시. 원래 말은 줄 글에 남지 않고 근거 전사 줄로 확인한다).
                     표 조각(parts)에서는 "right(STT: wrong)" 로 바꾼다 (표 칸 값은 SCRUM-218 범위 밖이라 전의 모양 그대로.
@@ -44,6 +42,8 @@ import logging
 import re
 from dataclasses import dataclass, replace
 
+from shared.jamo import has_number, similarity, sounds_alike, syllables  # noqa: F401  (similarity 는 시험이 여기서 가져간다)
+
 from .materials import agenda_points, opinion_covered, summary_seqs
 from .models import Material
 from .placement import Prompt, _one_line, _quote, ask, load_prompt
@@ -52,9 +52,6 @@ CORRECTION_KIND = "correction"
 CORRECTION_ERROR = "CORRECTION_ERROR"
 SWITCH_KEY = "MINUTES_CORRECTION"
 log = logging.getLogger("minutes.correction")
-MIN_SIMILARITY = 0.5
-MIN_SIMILARITY_GAP = 0.6                # 글자 수가 다를 때
-MAX_LENGTH_GAP = 2                      # 글자 수 차이 상한 (띄어쓰기는 세지 않음)
 EFFORT: str | None = None
 MAX_FIXES = 20                          # 답에서 읽는 쌍 수 상한. 넘는 것은 버린다
 MAX_SENT = 200                          # 결과 corrections 의 쌍 수 상한 (meeting-service 검사와 같음)
@@ -63,9 +60,6 @@ _QUOTED = re.compile(r"「[^」]*」")
 _HANGUL = re.compile(r"[가-힣]+(?: [가-힣]+)*")
 _WRITTEN = re.compile(r"[가-힣A-Za-z]+(?: [가-힣A-Za-z]+)*")          # 맞는 표기: 한글·영어
 _LATIN = re.compile(r"[A-Za-z]")
-_NUMBER = re.compile(r"(?:한|두|세|네|하나|둘|셋|넷|다섯|여섯|일곱|여덟|아홉|열|스물|서른|마흔|쉰|"
-                     r"일|이|삼|사|오|육|칠|팔|구|십|백|천|만)+"
-                     r"(?:개|주|명|시|분|초|번|일|달|년|월|시간|주일|퍼센트|차|살|배|등)?")
 
 
 @dataclass(frozen=True)
@@ -215,14 +209,7 @@ def check_fix(wrong: str, right: str, reading: str | None, targets: list[Materia
         heard = right
     if not _HANGUL.fullmatch(wrong) or not any(wrong in m.text for m in targets):
         return False
-    if wrong in heard or heard in wrong or _syllables(wrong) < 2 or _syllables(heard) < 2:
-        return False
-    if _has_number(wrong) or _has_number(heard):
-        return False
-    gap = abs(_syllables(wrong) - _syllables(heard))
-    if gap > MAX_LENGTH_GAP:
-        return False
-    return similarity(wrong, heard) >= (MIN_SIMILARITY if gap == 0 else MIN_SIMILARITY_GAP)
+    return sounds_alike(wrong, heard)
 
 
 def respelling(wrong: str, right: str, reading: str | None, targets: list[Material], written: str) -> bool:
@@ -235,7 +222,7 @@ def respelling(wrong: str, right: str, reading: str | None, targets: list[Materi
         return False
     if not _HANGUL.fullmatch(wrong) or not any(wrong in m.text for m in targets):
         return False
-    return _syllables(wrong) >= 2 and not _has_number(wrong)
+    return syllables(wrong) >= 2 and not has_number(wrong)
 
 
 def has_source(right: str, sources: str, written: str) -> bool:
@@ -265,34 +252,3 @@ def apply(materials: list[Material], pairs: list[tuple[str, str]]) -> list[Mater
         out.append(replace(m, text=sub(m.text), parts=tuple((name, sub_part(value)) for name, value in m.parts)))
     return out
 
-
-def similarity(a: str, b: str) -> float:
-    """자모로 풀어 편집 거리로 잰 비슷함 (0~1). 띄어쓰기는 보지 않는다. 예: 테로폰·테라폼 0.71, 태로폰·테라폼 0.57."""
-    x, y = _jamo(a), _jamo(b)
-    return 1 - _distance(x, y) / max(len(x), len(y), 1)
-
-
-def _jamo(text: str) -> list[str]:
-    out = []
-    for ch in text.replace(" ", ""):
-        code = ord(ch) - 0xAC00
-        cho, jung, jong = code // 588, code % 588 // 28, code % 28
-        out += [f"c{cho}", f"v{jung}"] + ([f"j{jong}"] if jong else [])
-    return out
-
-
-def _distance(x: list[str], y: list[str]) -> int:
-    row = list(range(len(y) + 1))
-    for i, a in enumerate(x, 1):
-        prev, row[0] = row[0], i
-        for j, b in enumerate(y, 1):
-            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (a != b))
-    return row[-1]
-
-
-def _syllables(text: str) -> int:
-    return len(text.replace(" ", ""))
-
-
-def _has_number(text: str) -> bool:
-    return any(ch.isdigit() for ch in text) or any(_NUMBER.fullmatch(t) for t in text.split())

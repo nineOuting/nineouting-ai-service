@@ -14,6 +14,7 @@ RAG 파이프라인 (문서 넣기·검색·답변). 작업 규칙은 `AGENTS.md
 | 답변 API (검색 → LLM → 근거 번호 검사) | 구현. LLM 은 설정으로 고름: 가짜(기본, 답 앞에 `[시험용 답변]`) / Gemini(시험) / OpenAI(운영, SDK 는 모델을 정할 때 추가) |
 | 업로드 문서(PDF·워드·엑셀) | 받기·형식 확인(SCRUM-106), PDF 읽기(SCRUM-107, PDFium), 워드 읽기(SCRUM-108), 엑셀 읽기(SCRUM-109) 구현. 정제·크기 상한은 SCRUM-110 |
 | 회의 중 챗봇 (`POST /internal/rag/chat`) | 이어지는 질문 + 회의록·첨부 자료로 답하기 (SCRUM-223), 진행 중 회의(안건 보드·최근 전사 줄, SCRUM-224), 일반 지식과 오늘 날짜(`[일반]`, SCRUM-225) 구현. 명세 `docs/api/rag-chat-contract.md` |
+| 챗봇 흘려 보내기 (`POST /internal/rag/chat/stream`) | 같은 요청에 답 조각(`delta`)과 최종 결과(`done`)를 SSE 로 보냄 (SCRUM-472). 명세 `docs/api/rag-chat-stream-contract.md` |
 
 원본 명세는 노션 "RAG 인터페이스 명세".
 
@@ -221,6 +222,26 @@ cd <저장소 루트> && set -a && . ./.env && set +a
 .venv/bin/python -m rag.try_chat --project --live rag/tests/fixtures/chat_project/live_1112.json --user 55 --user-name 한지우
 .venv/bin/python -m rag.try_chat --project --live rag/tests/fixtures/chat_project/live_1112_long.json --user 55 --user-name 한지우   # 넘치는 회의
 ```
+
+### 회의 중 챗봇 흘려 보내기 `POST /internal/rag/chat/stream`
+
+명세는 `docs/api/rag-chat-stream-contract.md` (위 챗봇에서 달라지는 것만). 요청, 근거 모으기, 판정, 최종 결과 모양은 `/chat` 과 같다 (서버 안에서 같은 코드를 쓴다, `rag/chat_stream.py`).
+
+```
+입력 검사 → 400 JSON / 준비 확인 → 503 JSON / ①~③ 고쳐 쓰기·근거 모으기 → DB 오류 503 JSON
+그다음 200 text/event-stream:
+  event: delta  data: {"text": "..."}        0번 이상, 이어 붙인다
+  : ping                                     10초 동안 보낼 것이 없으면
+  event: done   data: {/chat 응답과 같은 모양}  맨 끝 1번. 저장할 답은 늘 done.answer
+```
+
+- AI 답은 일꾼 스레드가 흘려 받는다 (FastAPI 스레드 풀이 아닌 따로 만든 스레드). openai 만 흘려 받고, gemini·가짜 AI 는 답 전체를 `delta` 하나로 보낸다
+- 화면에 나가면 안 되는 것은 붙잡는다: 답 앞의 `NO_ANSWER`(앞 공백 건너뛰고 비교, 앞 9자가 같으면 뒤 글도 끝까지 안 보냄), 조각 사이에서 잘린 개인정보 대체 표시(`<`부터 최대 20자, `shared/masking.py` 의 `Unmasker`)
+- 시간: 기본 모델은 min(25초, 남은 시간)을 SDK 읽기 시간 제한으로 건다. 조각 사이 간격에 걸리므로 첫 조각까지 25초, 그 뒤에도 조각 사이가 25초를 넘으면 실패다. 전체 60초는 생성기가 지키고, 넘기면 `done`(failed, `llm_timeout`)을 보낸다
+- 폴백: 화면에 글이 나가기 전(`delta` 0개)에 기본 모델이 실패했을 때만, 남은 시간이 10초 이상이면 부른다. 글이 나간 뒤 실패하면 `failed` (`llm_failed` / `llm_timeout`)
+- 받는 쪽이 끊으면 AI 스트림을 닫는다. Starlette 는 보내기가 실패해야 끊김을 알아채므로 늦어도 다음 ping(10초) 때 멈춘다. `done` 은 보내지 않는다
+- 로그: `/chat` 의 칸에 `stream=1 first_token_ms=… deltas=… end=done|client_closed|deadline` 만 더한다. 답 글과 조각은 남기지 않는다
+- 손 시험: `.venv/bin/python -m rag.try_chat --stream` (조각을 오는 대로 찍고 첫 조각까지 걸린 시간·조각 수·ping 수를 보여 준다)
 
 ## 작업자
 

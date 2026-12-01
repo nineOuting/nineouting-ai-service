@@ -1,4 +1,5 @@
 """LLM 연결. RAG 답변(rag/)과 회의록 초안(minutes/)이 같이 쓴다. 공급자를 바꿔 끼울 수 있게 generate() 하나만 둔다.
+흘려 받기(챗봇 스트리밍)는 stream_text() 로 부른다. openai 만 stream() 이 있고, 나머지는 generate() 답을 조각 하나로 준다.
 
 설정 이름은 부르는 쪽이 앞부분(prefix)을 넘긴다. RAG 는 RAG_LLM, 회의록 초안은 MINUTES_LLM (minutes/llm_config.py).
   {prefix}_PROVIDER   fake (기본, 시험용 가짜) / gemini (시험) / openai (운영)
@@ -23,7 +24,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Protocol
 
-from shared.masking import mask, unmask
+from shared.masking import Unmasker, mask, unmask, warn_leftover
 
 PROVIDERS = ("fake", "gemini", "openai")
 DEFAULT_TIMEOUT_S = 30.0
@@ -144,6 +145,113 @@ class OpenAILLM:
         u = r.usage
         return Reply(text, None if u is None else u.prompt_tokens, None if u is None else u.completion_tokens)
 
+    def stream(self, system, user, timeout_s, effort=None) -> "TextStream":
+        """답을 조각으로 흘려 받는다. 토큰 수는 스트림 끝에 온다 (include_usage).
+        timeout_s 는 SDK 의 읽기 시간 제한이라 "조각 사이 간격"에 걸린다 (첫 조각까지 포함). 전체 마감은 부르는 쪽이 지킨다.
+        여기서는 요청을 보내고 응답 머리까지 받는다. 조각은 돌려준 스트림을 읽을 때 온다."""
+        extra = {"reasoning_effort": effort} if effort else {}
+        try:
+            raw = self._client.with_options(timeout=timeout_s).chat.completions.create(
+                model=self.model, messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                stream=True, stream_options={"include_usage": True}, **extra)
+        except Exception as e:
+            raise _wrap(e) from None
+        return OpenAIStream(raw)
+
+
+class TextStream:
+    """흘려 받는 답. for 로 글 조각을 읽고, 다 읽은 뒤 input_tokens·output_tokens 를 본다.
+    close() 는 다른 스레드에서 불러도 된다 (읽기를 멈추고 연결을 닫는다). 공급자 예외는 LLMTimeout·LLMError 로 바꿔 낸다."""
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def __iter__(self):
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+class OpenAIStream(TextStream):
+    def __init__(self, raw):
+        self._raw = raw
+
+    def __iter__(self):
+        got = False
+        try:
+            for chunk in self._raw:
+                u = getattr(chunk, "usage", None)
+                if u is not None:
+                    self.input_tokens, self.output_tokens = u.prompt_tokens, u.completion_tokens
+                for c in chunk.choices or ():
+                    piece = c.delta.content if c.delta is not None else None
+                    if piece:
+                        got = True
+                        yield piece
+        except Exception as e:
+            raise _wrap(e) from None
+        if not got:
+            raise LLMError("빈 응답")
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception as e:                      # 닫다가 난 오류는 이름만 남기고 넘어간다
+            log.info("AI 스트림 닫기 오류: %s", type(e).__name__)
+
+
+class OneShotStream(TextStream):
+    """흘려 보내지 않는 공급자(gemini, 시험용 가짜 AI)의 답을 조각 하나로 돌려준다."""
+
+    def __init__(self, reply: Reply):
+        self.reply = reply
+        self.input_tokens, self.output_tokens = reply.input_tokens, reply.output_tokens
+
+    def __iter__(self):
+        if self.reply.text:
+            yield self.reply.text
+
+
+def stream_text(llm, system, user, timeout_s, effort=None) -> TextStream:
+    """llm 에 stream 이 있으면 흘려 받고, 없으면 generate 의 답 전체를 조각 하나로 (명세 rag-chat-stream 5장).
+    generate 쪽은 여기서 답이 다 올 때까지 기다린다."""
+    extra = {"effort": effort} if effort else {}
+    if hasattr(llm, "stream"):
+        return llm.stream(system, user, timeout_s, **extra)
+    return OneShotStream(llm.generate(system, user, timeout_s, **extra))
+
+
+class UnmaskedStream(TextStream):
+    """MaskingLLM.stream 의 결과. 받은 조각의 대체 표시를 되돌리며 내보낸다 (잘린 표시는 붙잡았다가 이어서)."""
+
+    def __init__(self, inner: TextStream, table: dict[str, str]):
+        self.inner, self.table = inner, table
+
+    def __iter__(self):
+        u, restored = Unmasker(self.table), []
+        for piece in self.inner:
+            out = u.feed(piece)
+            if out:
+                restored.append(out)
+                yield out
+        tail = u.flush()
+        if tail:
+            restored.append(tail)
+            yield tail
+        if self.table:
+            warn_leftover("".join(restored))
+
+    @property
+    def input_tokens(self):
+        return self.inner.input_tokens
+
+    @property
+    def output_tokens(self):
+        return self.inner.output_tokens
+
+    def close(self):
+        self.inner.close()
+
 
 class MaskingLLM:
     """외부로 보내는 user 글의 개인정보를 가리고, 답을 원래 값으로 되돌린다. system 은 고정 문구라 가리지 않는다.
@@ -161,6 +269,14 @@ class MaskingLLM:
         extra = {"effort": effort} if effort else {}
         reply = self.inner.generate(system, masked, timeout_s, **extra)
         return replace(reply, text=unmask(reply.text, table))
+
+    def stream(self, system, user, timeout_s, effort=None) -> TextStream:
+        """흘려 받기. 감싼 공급자에 stream 이 없으면 답 전체를 조각 하나로 받는다."""
+        try:
+            masked, table = mask(user)
+        except Exception as e:
+            raise LLMError(f"개인정보 가리기 실패: {type(e).__name__}") from None
+        return UnmaskedStream(stream_text(self.inner, system, masked, timeout_s, effort), table)
 
 
 def make_llm(env, prefix: str, timeout_key: str | None = None,

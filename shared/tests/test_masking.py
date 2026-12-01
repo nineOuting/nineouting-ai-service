@@ -275,3 +275,74 @@ def test_masked_call_은_가리다_오류가_나면_부르지_않음(monkeypatch
     with pytest.raises(RuntimeError):
         wrapped("p", "m", "s", "u")
     assert calls == []
+
+
+# ---- 흘려 받는 답 되돌리기 (챗봇 스트리밍) ----
+
+TABLE = {"<PHONE_1>": "010-1234-5678", "<EMAIL_1>": "a@example.com"}
+
+
+def feed_all(pieces, table=TABLE):
+    u = masking.Unmasker(table)
+    out = [u.feed(p) for p in pieces]
+    return out, u.flush()
+
+
+@pytest.mark.parametrize("pieces", [
+    ["번호는 <PHONE_1> 이에요"],
+    ["번호는 <PHO", "NE_1> 이에요"],
+    ["번호는 <", "PHONE", "_1", "> 이에요"],
+    ["<EMAIL_1><PHO", "NE_1>"],
+    ["a < b 이고 ", "c > d"],
+    ["끝이 <PHONE_1"],
+    ["<PHONE_9> 는 표에 없음"],
+])
+def test_조각으로_받아도_전체를_되돌린_것과_같음(pieces):
+    out, tail = feed_all(pieces)
+    assert "".join(out) + tail == unmask("".join(pieces), TABLE)
+
+
+def test_잘린_표시는_이어질_때까지_붙잡음():
+    out, tail = feed_all(["번호는 <PHO", "NE_1> 이에요"])
+    assert out == ["번호는 ", "010-1234-5678 이에요"] and tail == ""
+
+
+def test_20자_넘도록_닫는_꺾쇠가_없으면_내보냄():
+    out, _ = feed_all(["a <" + "가" * 19, "나"])
+    assert out[0] == "a " and out[1] == "<" + "가" * 19 + "나"
+
+
+def test_가린_것이_없으면_붙잡지_않음():
+    out, tail = feed_all(["번호 <PHO", "NE_1>"], table={})
+    assert out == ["번호 <PHO", "NE_1>"] and tail == ""
+
+
+def test_흘려_받기도_가린_글만_보내고_조각을_되돌림():
+    from shared.llm import TextStream
+
+    class Pieces(TextStream):
+        def __iter__(self):
+            yield from ["전화는 <PHO", "NE_1> 로 [1]."]
+
+    class StreamSpy:
+        name, model = "spy", "m"
+
+        def __init__(self):
+            self.users = []
+
+        def stream(self, system, user, timeout_s):
+            self.users.append(user)
+            return Pieces()
+
+    spy = StreamSpy()
+    got = list(MaskingLLM(spy).stream("s", "번호 010-1234-5678", 1.0))
+    assert "010-1234-5678" not in spy.users[0] and "<PHONE_1>" in spy.users[0]
+    assert "".join(got) == "전화는 010-1234-5678 로 [1]."
+
+    class GenOnly:                                                   # stream 이 없는 공급자
+        name, model = "gen", "m"
+
+        def generate(self, system, user, timeout_s):
+            return Reply("전화는 <PHONE_1> 로 [1].", 5, 6)
+    s = MaskingLLM(GenOnly()).stream("s", "번호 010-1234-5678", 1.0)
+    assert list(s) == ["전화는 010-1234-5678 로 [1]."] and (s.input_tokens, s.output_tokens) == (5, 6)

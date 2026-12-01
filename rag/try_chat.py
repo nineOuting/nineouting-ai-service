@@ -6,6 +6,8 @@
   .venv/bin/python -m rag.try_chat                                   합성 예시 회의록으로
   .venv/bin/python -m rag.try_chat --file a.json --title "첫 회의" --file b.json --title "후속 회의"
   .venv/bin/python -m rag.try_chat --show-rewrite                    고친 질문도 보여 준다 (아래)
+  .venv/bin/python -m rag.try_chat --stream                          흘려 보내기 주소(/chat/stream)로 묻는다.
+      답 조각을 오는 대로 찍고, 첫 조각까지 걸린 시간·조각 수·ping 수를 보여 준다. 기록에 더하는 답은 done 의 answer 다
   .venv/bin/python -m rag.try_chat --project --live rag/tests/fixtures/chat_project/live_1112.json --user 55 --user-name 한지우
       합성 프로젝트의 회의록 5개(10/08~11/05)를 넣고, 11/12 진행 중 회의(안건 보드·최근 전사 줄)를 질문마다 같이 보낸다.
       질문한 사람은 한지우(55). 넘치는 회의는 live_1112_long.json.
@@ -31,6 +33,8 @@ import argparse
 import hashlib
 import json
 import sys
+import urllib.error
+import urllib.request
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -134,6 +138,39 @@ def show(result, secs):
         print("         " + c["text"].replace("\n", "\n         "))
 
 
+def call_stream(server, body, timeout=70):
+    """/chat/stream 을 부르고 조각을 오는 대로 찍는다. (상태 코드, done 또는 오류 본문, 첫 조각까지 초, 조각 수, ping 수)."""
+    req = urllib.request.Request(server + f"{PREFIX}/chat/stream", data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    t0, first, deltas, pings, done, event = time.monotonic(), None, 0, 0, None, None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            print("  ─ 흘러나온 글: ", end="", flush=True)
+            for raw in r:
+                line = raw.decode("utf-8").rstrip("\n")
+                if line.startswith(":"):
+                    pings += 1
+                elif line.startswith("event: "):
+                    event = line[7:]
+                elif line.startswith("data: "):
+                    data = json.loads(line[6:])
+                    if event == "delta":
+                        if first is None:
+                            first = time.monotonic() - t0
+                        deltas += 1
+                        print(data["text"], end="", flush=True)
+                    elif event == "done":
+                        done = data
+            print()
+            return r.status, done, first, deltas, pings
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw), None, 0, 0
+        except ValueError:
+            return e.code, raw.decode("utf-8", "replace"), None, 0, 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="회의록을 넣고 챗봇 API 로 대화하듯 질문해 본다")
     p.add_argument("--file", type=Path, action="append", help="회의록 JSON. 여러 번 쓰면 여러 문서 (생략하면 합성 예시)")
@@ -154,6 +191,7 @@ def main(argv=None):
     p.add_argument("--wait", type=float, default=120, help="처리를 기다리는 최대 초")
     p.add_argument("--keep", action="store_true", help="끝나도 시험 문서를 지우지 않음")
     p.add_argument("--show-rewrite", action="store_true", help="고친 질문도 보여 줌 (AI 를 한 번 더 부름)")
+    p.add_argument("--stream", action="store_true", help="흘려 보내기 주소(/chat/stream)로 묻는다")
     args = p.parse_args(argv)
     if args.project and args.file:
         p.error("--project 와 --file 은 같이 쓰지 않는다")
@@ -260,7 +298,16 @@ def main(argv=None):
             if live_on:
                 body.update(live)
             t0 = time.monotonic()
-            code, result = call(server, "POST", f"{PREFIX}/chat", body)
+            if args.stream:
+                code, result, first, n_deltas, n_pings = call_stream(server, body)
+                if code == 200 and result is None:
+                    print("  ─ done 없이 끊김 (failed 로 보고 기록에 더하지 않음)\n")
+                    continue
+                if code == 200:
+                    print(f"  ─ 첫 조각까지 " + (f"{first:.1f}초" if first is not None else "없음 (조각 없이 done)")
+                          + f", 조각 {n_deltas}개, ping {n_pings}번")
+            else:
+                code, result = call(server, "POST", f"{PREFIX}/chat", body)
             if code != 200:
                 print(f"  ─ 오류 {code}: {result}\n")
                 continue

@@ -138,10 +138,46 @@ def unmask(text: str, table: dict[str, str]) -> str:
     if not table:
         return text
     restored = _TOKEN.sub(lambda m: table.get(m.group(0), m.group(0)), text)
+    warn_leftover(restored)
+    return restored
+
+
+def warn_leftover(restored: str) -> None:
     left = len(_LEFTOVER.findall(restored))
     if left:
         log.warning("대체 표시를 되돌리지 못함: count=%d", left)
-    return restored
+
+
+TOKEN_HOLD_MAX = 20      # 흘려 받을 때 "<" 뒤로 이만큼 ">" 가 없으면 대체 표시가 아닌 것으로 본다 (가장 긴 표시는 13자 안팎)
+
+
+class Unmasker:
+    """흘려 받는 답 조각의 대체 표시를 되돌린다 (명세 rag-chat-stream 3.3).
+    표시가 조각 사이에서 잘리면 "<" 부터 붙잡아 두었다가 다음 조각과 이어서 되돌린다.
+    "<" 뒤로 TOKEN_HOLD_MAX 자가 넘도록 ">" 가 없으면 그대로 내보낸다. 가린 것이 없으면(표가 비면) 붙잡지 않는다.
+    feed 로 내보낸 글을 모두 이으면 unmask(전체 글) 과 같다."""
+
+    def __init__(self, table: dict[str, str]):
+        self.table = table
+        self._held = ""
+
+    def feed(self, piece: str) -> str:
+        if not self.table:
+            return piece
+        text = self._held + piece
+        cut = len(text)
+        i = text.rfind("<")
+        if i != -1 and ">" not in text[i:] and len(text) - i <= TOKEN_HOLD_MAX:
+            cut = i
+        self._held = text[cut:]
+        return self._restore(text[:cut])
+
+    def flush(self) -> str:
+        text, self._held = self._held, ""
+        return self._restore(text)
+
+    def _restore(self, text: str) -> str:
+        return _TOKEN.sub(lambda m: self.table.get(m.group(0), m.group(0)), text) if text else text
 
 
 def masked_call(fn):

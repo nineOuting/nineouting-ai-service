@@ -270,10 +270,25 @@ def kst_now() -> datetime:
     return datetime.now(KST)
 
 
-def chat(req: ChatRequest, connection, embedder, llm, prompts: ChatPrompts, budget: Budget = Budget(),
-         request_id=None, clock=time.monotonic, now: Callable[[], datetime] = kst_now) -> dict:
-    """명세의 응답 dict. DB 오류는 그대로 올린다 (API 가 503 으로 바꾼다). 마감을 넘겨도 200 (failed + llm_timeout).
-    now: <지금> 칸에 넣을 서버 시각 (시험에서 고정한다)."""
+@dataclass
+class Prepared:
+    """①~③을 마치고 AI 를 부르기 직전의 상태. 한 번에 답하기(chat)와 흘려 보내기(chat_stream)가 같이 쓴다."""
+    system: str                  # 답하기 지시문
+    user: str                    # 답하기 입력 (대화·자료·질문)
+    evidence: list               # [1]..[n] 근거
+    tag: str                     # 로그 칸 (ID·개수·걸린 시간만)
+    t0: float                    # 요청을 받은 시각 (clock 기준)
+    clock: Callable[[], float]
+    deadline_s: float
+
+    def left(self) -> float:
+        return self.deadline_s - (self.clock() - self.t0)
+
+
+def prepare(req: ChatRequest, connection, embedder, llm, prompts: ChatPrompts, budget: Budget = Budget(),
+            request_id=None, clock=time.monotonic, now: Callable[[], datetime] = kst_now) -> Prepared:
+    """① 고쳐 쓰기, ② 근거 모으기, ③ 합치기와 답하기 입력 만들기. DB 오류는 그대로 올린다 (API 가 503 으로 바꾼다).
+    DB 연결은 이 안에서 열고 닫는다 (흘려 보내는 동안 붙잡지 않는다)."""
     t0 = clock()
 
     def left():
@@ -300,38 +315,52 @@ def chat(req: ChatRequest, connection, embedder, llm, prompts: ChatPrompts, budg
     evidence = board + summary + lines + found
     tag += f" docs_found={len(found)} evidence={len(evidence)} search_ms={_ms(t1)}"
 
-    t2 = time.monotonic()
     tag += f" llm={llm.name}/{getattr(llm, 'model', '-')} prompt={prompts.chat.version}/{prompts.rewrite.version}"
-    try:
-        user = chat_input(req.query, turns, evidence, rw.query, req.user_name, now())
-        reply = generate_in_budget(llm, prompts.chat.text, user, budget, left)
-    except LLMTimeout as e:
-        log.warning("챗봇 failed %s llm_ms=%d code=%s error=%s left_ms=%d", tag, _ms(t2), LLM_TIMEOUT, e,
-                    left() * 1000)
-        return _result("failed", error_code=LLM_TIMEOUT)
-    except Exception as e:
-        detail = e if isinstance(e, LLMError) else type(e).__name__
-        log.warning("챗봇 failed %s llm_ms=%d code=%s error=%s left_ms=%d", tag, _ms(t2), LLM_FAILED, detail,
-                    left() * 1000)
-        return _result("failed", error_code=LLM_FAILED)
-    tag += f" llm_ms={_ms(t2)} tokens_in={reply.input_tokens} tokens_out={reply.output_tokens}"
-    if reply.model:
-        tag += f" answered_by={reply.model}" + (" fallback=1" if reply.fallback else "")
-    tag += f" left_ms={left() * 1000:.0f}"
+    user = chat_input(req.query, turns, evidence, rw.query, req.user_name, now())
+    return Prepared(prompts.chat.text, user, evidence, tag, t0, clock, budget.deadline_s)
 
-    text = (reply.text or "").strip()
-    status, refs, basis, why = judge_chat(text, len(evidence))
+
+def llm_failure(p: Prepared, tag: str, e: Exception, llm_ms: int) -> dict:
+    """AI 호출 실패 → failed (llm_timeout / llm_failed). 로그에는 예외 이름만 (LLMError 메시지도 이름뿐이다)."""
+    code = LLM_TIMEOUT if isinstance(e, LLMTimeout) else LLM_FAILED
+    detail = e if isinstance(e, LLMError) else type(e).__name__
+    log.warning("챗봇 failed %s llm_ms=%d code=%s error=%s left_ms=%d", tag, llm_ms, code, detail, p.left() * 1000)
+    return _result("failed", error_code=code)
+
+
+def finish(p: Prepared, text: str, tag: str) -> dict:
+    """⑤ 판정과 결과 dict. tag 는 AI 호출까지 붙인 로그 칸."""
+    text = (text or "").strip()
+    status, refs, basis, why = judge_chat(text, len(p.evidence))
+    total_ms = round((p.clock() - p.t0) * 1000)
     if why in ("no_answer", "no_marks"):
-        log.info("챗봇 no_result(%s) %s total_ms=%d", why, tag, _ms(t0))
+        log.info("챗봇 no_result(%s) %s total_ms=%d", why, tag, total_ms)
         return _result("no_result")
     if why == "bad_refs":
-        bad = [n for n in refs if not 1 <= n <= len(evidence)]
+        bad = [n for n in refs if not 1 <= n <= len(p.evidence)]
         log.warning("챗봇 failed(범위 밖 번호 %d개) %s code=%s", len(bad), tag, LLM_FAILED)
         return _result("failed", error_code=LLM_FAILED)
 
-    citations = [evidence[n - 1].citation(n) for n in sorted(refs)]
-    log.info("챗봇 answered %s basis=%s citations=%d total_ms=%d", tag, basis, len(citations), _ms(t0))
+    citations = [p.evidence[n - 1].citation(n) for n in sorted(refs)]
+    log.info("챗봇 answered %s basis=%s citations=%d total_ms=%d", tag, basis, len(citations), total_ms)
     return _result("answered", answer=text, citations=citations, basis=basis)
+
+
+def chat(req: ChatRequest, connection, embedder, llm, prompts: ChatPrompts, budget: Budget = Budget(),
+         request_id=None, clock=time.monotonic, now: Callable[[], datetime] = kst_now) -> dict:
+    """명세의 응답 dict. DB 오류는 그대로 올린다 (API 가 503 으로 바꾼다). 마감을 넘겨도 200 (failed + llm_timeout).
+    now: <지금> 칸에 넣을 서버 시각 (시험에서 고정한다)."""
+    p = prepare(req, connection, embedder, llm, prompts, budget, request_id, clock, now)
+    t2 = time.monotonic()
+    try:
+        reply = generate_in_budget(llm, p.system, p.user, budget, p.left)
+    except Exception as e:
+        return llm_failure(p, p.tag, e, _ms(t2))
+    tag = p.tag + f" llm_ms={_ms(t2)} tokens_in={reply.input_tokens} tokens_out={reply.output_tokens}"
+    if reply.model:
+        tag += f" answered_by={reply.model}" + (" fallback=1" if reply.fallback else "")
+    tag += f" left_ms={p.left() * 1000:.0f}"
+    return finish(p, reply.text, tag)
 
 
 def chat_prompts(chat_version: str | None = None, rewrite_version: str | None = None) -> ChatPrompts:
@@ -368,3 +397,7 @@ class Chatter:
 
     def run(self, connection, req: ChatRequest, request_id=None) -> dict:
         return chat(req, connection, self.get_embedder(), self.llm, self.prompts, self.budget, request_id)
+
+    def prepare(self, connection, req: ChatRequest, request_id=None) -> Prepared:
+        """흘려 보내기(/chat/stream)의 ①~③. 이어서 chat_stream.sse_events(prepared, self.llm, self.budget)."""
+        return prepare(req, connection, self.get_embedder(), self.llm, self.prompts, self.budget, request_id)

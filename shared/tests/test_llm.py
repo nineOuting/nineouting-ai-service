@@ -197,3 +197,65 @@ def test_openai_예외_변환(error, timeout):
 def test_openai_빈_응답은_실패():
     with pytest.raises(LLMError):
         OpenAILLM("gpt-test", "k", client=FakeOpenAI(openai_reply(""))).generate("s", "u", 1)
+
+
+# ---- OpenAI 흘려 받기 (챗봇 스트리밍) ----
+
+class FakeRawStream:
+    """openai.Stream 흉내. 조각(ChatCompletionChunk 모양)을 차례로 내고, 예외를 끼울 수 있다."""
+
+    def __init__(self, *chunks):
+        self.chunks, self.closed = list(chunks), False
+
+    def __iter__(self):
+        for c in self.chunks:
+            if isinstance(c, Exception):
+                raise c
+            yield c
+
+    def close(self):
+        self.closed = True
+
+
+def piece(text=None, usage=None, choices=True):
+    return NS(choices=[NS(delta=NS(content=text))] if choices else [], usage=usage)
+
+
+def test_openai_흘려_받기는_조각과_끝의_토큰_수():
+    raw = FakeRawStream(piece(None), piece("디자인 "), piece("시안 [1]."), piece(choices=False,
+                        usage=NS(prompt_tokens=700, completion_tokens=60)))
+    client = FakeOpenAI(raw)
+    s = OpenAILLM("gpt-test", "k", client=client).stream("s", "u", 25.0, effort="low")
+    assert list(s) == ["디자인 ", "시안 [1]."]
+    assert (s.input_tokens, s.output_tokens) == (700, 60)
+    kw = client.calls[0]
+    assert kw["stream"] is True and kw["stream_options"] == {"include_usage": True} and kw["reasoning_effort"] == "low"
+    assert client.timeouts == [25.0]
+    s.close()
+    assert raw.closed
+
+
+@pytest.mark.parametrize("error, timeout", [(APITimeoutError("느림"), True), (RuntimeError("끊김"), False)])
+def test_openai_흘려_받기_예외_변환(error, timeout):
+    with pytest.raises(LLMError) as e:                                   # 요청 때
+        OpenAILLM("gpt-test", "k", client=FakeOpenAI(error=error)).stream("s", "u", 1)
+    assert isinstance(e.value, LLMTimeout) is timeout
+    s = OpenAILLM("gpt-test", "k", client=FakeOpenAI(FakeRawStream(piece("앞"), error))).stream("s", "u", 1)
+    got = []
+    with pytest.raises(LLMError) as e:                                   # 읽는 중
+        for p in s:
+            got.append(p)
+    assert got == ["앞"] and isinstance(e.value, LLMTimeout) is timeout and "끊김" not in str(e.value)
+
+
+def test_openai_흘려_받기_빈_응답은_실패():
+    s = OpenAILLM("gpt-test", "k", client=FakeOpenAI(FakeRawStream(piece(None), piece("")))).stream("s", "u", 1)
+    with pytest.raises(LLMError):
+        list(s)
+
+
+def test_stream이_없는_공급자는_답_전체를_조각_하나로():
+    from shared.llm import FakeLLM, stream_text
+    s = stream_text(FakeLLM(), "s", "[1] (회의, 위치)\n근거", 1)
+    parts = list(s)
+    assert len(parts) == 1 and parts[0].startswith(FakeLLM.MARK)

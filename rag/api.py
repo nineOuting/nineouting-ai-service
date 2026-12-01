@@ -7,6 +7,8 @@
   POST   {prefix}/answer                    답변 → 200 {status, answer, citations, errorCode}
   POST   {prefix}/chat                      회의 중 챗봇 → 200 {status, basis, answer, citations, errorCode}
                                             (명세 docs/api/rag-chat-contract.md)
+  POST   {prefix}/chat/stream               챗봇 답을 흘려 보내기 → 200 text/event-stream (delta… done) / 400 / 503
+                                            (명세 docs/api/rag-chat-stream-contract.md)
 
 업로드 문서(sourceType=upload)는 허용 저장소(RAG_UPLOAD_ALLOWED_HOSTS)가 설정됐을 때만 받는다. 없으면 400.
 읽는 형식은 pdf·docx·xlsx 와 텍스트(txt·md 등 글자로 읽히는 파일, SCRUM-309). 그 밖은 unsupported_format.
@@ -26,10 +28,11 @@ from dataclasses import replace
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Path, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from shared.callback import CallbackNotAllowed
 from .chat import ROLES, ChatRequest, Turn
+from .chat_stream import HEADERS as STREAM_HEADERS, MEDIA_TYPE as STREAM_MEDIA_TYPE, sse_events
 from .download import UPLOAD_OFF, FileUrlNotAllowed, UploadSettings, check_file_url
 from .errors import IngestError
 from .jobs import IngestRequest, submit
@@ -156,6 +159,11 @@ CHAT_SCHEMA = {
                                        f"text 는 {MAX_LIVE_SUMMARY_TEXT}자 이하. 표에 없는 칸은 무시한다"},
     },
 }
+STREAM_EXAMPLE = (
+    'event: delta\ndata: {"text": "디자인 시안은 다음 주 수요일까지 "}\n\n'
+    'event: delta\ndata: {"text": "다시 보기로 했어요 [1]."}\n\n'
+    'event: done\ndata: {"status": "answered", "basis": "sources", "answer": "디자인 시안은 다음 주 수요일까지 다시 보기로 했어요 [1].", '
+    '"citations": [...], "errorCode": null}\n\n')
 CHAT_RESULT_EXAMPLE = {
     "status": "answered", "basis": "sources",
     "answer": "디자인 시안 수정은 11월 20일까지 하기로 했어요 [1].",
@@ -613,5 +621,38 @@ def make_router(pool, allowed_callback_hosts=None, request_id_header=REQUEST_ID_
         except db_down as e:
             log.error("챗봇 DB 오류 request_id=%s error=%s", rid, type(e).__name__)
             return not_ready("DB 를 쓸 수 없음")
+
+    @router.post(
+        "/chat/stream", summary="회의 중 챗봇 (흘려 보내기)",
+        description="/chat 과 같은 요청에 답을 AI 가 쓰는 대로 흘려 보낸다 (명세 docs/api/rag-chat-stream-contract.md). "
+                    "입력 오류 400, 준비 안 됨·DB 오류 503 은 /chat 과 같은 JSON 이다. 그 밖에는 200 text/event-stream 으로 "
+                    "delta 이벤트({\"text\"}, 이어 붙인다)를 0번 이상, 마지막에 done 이벤트(/chat 응답과 같은 모양)를 1번 보낸다. "
+                    "저장할 답·출처·상태는 늘 done 에서 가져온다. 첫 글자를 기다리는 동안 10초마다 \": ping\" 주석 줄을 보낸다.",
+        openapi_extra={"requestBody": {"required": True, "content": {"application/json": {
+            "schema": CHAT_SCHEMA, "example": CHAT_EXAMPLE}}}},
+        response_class=StreamingResponse,
+        responses={200: {"description": "SSE 스트림 (delta… done)", "content": {"text/event-stream": {
+                       "example": STREAM_EXAMPLE}}},
+                   400: _error_doc("입력 오류", "INVALID_INPUT", "history[0].role 은 user 또는 assistant 이어야 함"),
+                   503: _error_doc("DB·임베딩 모델·LLM 설정이 준비되지 않음", "NOT_READY", "DB 를 쓸 수 없음")},
+    )
+    def post_chat_stream(request: Request, body: Any = Body(...)):
+        rid = request_id_of(request)
+        try:
+            req = parse_chat(body)
+        except InvalidInput as e:
+            log.info("챗봇 거부 request_id=%s reason=%s stream=1", rid, e)
+            return invalid(str(e))
+        reason = "챗봇 기능이 켜지지 않음" if chatter is None else chatter.not_ready_reason()
+        if reason:
+            log.error("챗봇 준비 안 됨 request_id=%s reason=%s stream=1", rid, reason)
+            return not_ready(reason)
+        try:
+            prepared = chatter.prepare(pool.connection, req, request_id=rid)
+        except db_down as e:
+            log.error("챗봇 DB 오류 request_id=%s error=%s stream=1", rid, type(e).__name__)
+            return not_ready("DB 를 쓸 수 없음")
+        return StreamingResponse(sse_events(prepared, chatter.llm, chatter.budget), media_type=STREAM_MEDIA_TYPE,
+                                 headers=STREAM_HEADERS)
 
     return router

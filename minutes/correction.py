@@ -29,6 +29,10 @@
                     "low" 는 덜 잡아(합성 사례 교정 맞음 4/10판) 기본값을 쓴다. 초안은 콜백으로 알려 사용자가 바로 기다리지 않는다
   실패              호출 실패, 시간 초과, 읽을 수 없는 답은 다시 시키지 않고 교정 없이 간다. 교정 때문에 초안이 실패하지 않게 한다.
                     예상하지 못한 예외(코드 버그 등)도 교정만 건너뛴다 (CORRECTION_ERROR, 로그에는 예외 이름만)
+  목록              통과한 쌍은 Correction.pairs 로도 남긴다. 결과 콜백의 corrections(명세 5.11, SCRUM-474)에는 to_send 가
+                    맞는 표기가 요청 안에 있던 쌍(guessed=false)만 넣는다. 백엔드는 같은 쌍이 회의 두 번에서 나오면 STT 용어로
+                    켜는데 짐작한 쌍은 틀릴 수 있어서다. 같은 쌍은 한 번, 최대 MAX_SENT 개, heard·fixed 가 MAX_TERM 자를
+                    넘는 쌍은 뺀다 (meeting-service 검사와 같은 값. 잘라 보내면 다른 말이 되므로 자르지 않는다)
 
 끄기              MINUTES_CORRECTION=0 (enabled_from_env). 요약 단계가 오인식을 충분히 잡게 되면 배포 설정만으로 끈다.
                     없거나 1 이면 켠다. 그 밖의 값은 설정 오류다 (끄려던 값이 조용히 켜진 채 돌지 않게)
@@ -53,6 +57,8 @@ MIN_SIMILARITY_GAP = 0.6                # 글자 수가 다를 때
 MAX_LENGTH_GAP = 2                      # 글자 수 차이 상한 (띄어쓰기는 세지 않음)
 EFFORT: str | None = None
 MAX_FIXES = 20                          # 답에서 읽는 쌍 수 상한. 넘는 것은 버린다
+MAX_SENT = 200                          # 결과 corrections 의 쌍 수 상한 (meeting-service 검사와 같음)
+MAX_TERM = 100                          # heard·fixed 글자 수 상한 (meeting-service 검사와 같음)
 _QUOTED = re.compile(r"「[^」]*」")
 _HANGUL = re.compile(r"[가-힣]+(?: [가-힣]+)*")
 _WRITTEN = re.compile(r"[가-힣A-Za-z]+(?: [가-힣A-Za-z]+)*")          # 맞는 표기: 한글·영어
@@ -75,6 +81,21 @@ class Correction:
     input_tokens: int = 0
     output_tokens: int = 0
     fallback_calls: int = 0
+    pairs: tuple[dict, ...] = ()        # 통과한 쌍 (명세 5.11 모양). 회의 내용이므로 로그에 남기지 않는다
+
+
+def to_send(c: Correction) -> list[dict]:
+    """결과 콜백의 corrections. 짐작한 쌍은 빼고, 같은 쌍은 한 번, 글자 수 상한을 넘는 쌍은 빼고, MAX_SENT 개까지."""
+    out, seen = [], set()
+    for p in c.pairs:
+        key = (p["heard"], p["fixed"])
+        if p["guessed"] or key in seen or len(p["heard"]) > MAX_TERM or len(p["fixed"]) > MAX_TERM:
+            continue
+        seen.add(key)
+        out.append(dict(p))
+        if len(out) == MAX_SENT:
+            break
+    return out
 
 
 def enabled_from_env(env) -> bool:
@@ -108,12 +129,14 @@ def _correct(materials, agendas, summary, llm, timeout_s, prompt, call_retries) 
         return Correction(materials, error_code=outcome.error_code, **usage)
     pairs = outcome.placement
     passed = [p for p in pairs if check_fix(*p, targets, written)]
-    guessed = sum(not has_source(right, sources, written) for _, right, _ in passed)
-    respelled = sum(wrong == reading for wrong, _, reading in passed)
+    listed = tuple({"heard": wrong, "fixed": right,
+                    "reading": reading if _LATIN.search(right) else None,     # 한글뿐인 표기는 읽는 소리가 없다 (5.11)
+                    "respelled": wrong == reading,
+                    "guessed": not has_source(right, sources, written)} for wrong, right, reading in passed)
     fixed = apply(materials, [p[:2] for p in passed])
     changed = sum(a is not b for a, b in zip(materials, fixed))
-    return Correction(fixed, fixes=len(pairs), applied=len(passed), guessed=guessed, respelled=respelled, changed=changed,
-                      **usage)
+    return Correction(fixed, fixes=len(pairs), applied=len(passed), guessed=sum(p["guessed"] for p in listed),
+                      respelled=sum(p["respelled"] for p in listed), changed=changed, pairs=listed, **usage)
 
 
 def build_user(materials: list[Material], agendas: list[dict], summary: dict) -> str:

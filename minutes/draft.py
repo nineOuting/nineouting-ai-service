@@ -11,6 +11,8 @@
 STT 오인식 교정 (명세 7.7): 처음 초안에서 재료를 만든 뒤 칸을 고르기 전에 AI 를 한 번 더 불러 "잘못 적힌 말 → 맞는 표기" 쌍만 받고,
   코드가 검사해 통과한 것만 재료 글에 반영한다 (correction.py). 교정이 실패해도 교정 없이 초안을 만든다. 다시 배치에서는 하지 않는다.
   correction=False 면 부르지 않는다 (배포 설정 MINUTES_CORRECTION=0)
+  통과한 쌍 중 맞는 표기가 요청 안에 있던 것은 결과 corrections 로도 돌려준다 (명세 5.11, SCRUM-474. correction.to_send).
+  교정을 끄거나, 실패하거나, 다시 배치거나, AI 를 부르지 않는 경우는 빈 목록
 문장 다듬기 (명세 7.8, SCRUM-218): 처음 초안에서 배치·표 채우기 뒤, 글 필드에 놓인 재료의 글을 회의록 문체로 맞춘다 (polish.py).
   읽은 값이 붙은 수 인용은 코드가 늘 바꾸고(①), polish=True 면 AI 가 다시 쓴 글을 코드가 검사해 통과한 줄만 쓴다(②③).
   다듬기가 실패해도 ① 의 글로 초안을 만든다. 다시 배치에서는 하지 않는다 (이전 줄 글 그대로). polish=False 면 ② 를 하지 않는다
@@ -25,7 +27,7 @@ AI 가 채우는 표 필드 (명세 7.6): 배치 뒤 재료가 놓인 표 필드
 import logging
 import time
 
-from .correction import CORRECTION_KIND, Correction, correct
+from .correction import CORRECTION_KIND, Correction, correct, to_send
 from .lines import build_sections, group, unplaced_lines
 from .materials import build_materials
 from .models import NO_GROUPING, TABLE, Placement
@@ -71,6 +73,7 @@ def make_draft(body: dict, llm, timeout_s: float = 60.0, max_retries: int = 2, p
            f" materials={len(materials)}"
            f" previous={len(previous)}")
     not_sent = [m.source() for m in unreferenced]      # 이전 초안에 없던 요약 항목 (다시 배치)
+    corrections: list[dict] = []                         # 결과 corrections (명세 5.11)
 
     if len(materials) > MAX_MATERIALS:
         log.warning("초안 실패 %s error=%s", tag, INPUT_TOO_LONG)
@@ -90,8 +93,8 @@ def make_draft(body: dict, llm, timeout_s: float = 60.0, max_retries: int = 2, p
         if correction:
             correction_prompt = correction_prompt or load_prompt(kind=CORRECTION_KIND)
             fixed = correct(materials, body["agendas"], body["summary"], llm, timeout_s, correction_prompt, call_retries)
-            materials = fixed.materials
-            tag += _correction_tag(correction_prompt, fixed)
+            materials, corrections = fixed.materials, to_send(fixed)
+            tag += _correction_tag(correction_prompt, fixed) + f" correction_sent={len(corrections)}"
         else:
             tag += " correction=off"
     outcome = place(items, materials, llm, timeout_s, max_retries, prompt, call_retries)
@@ -138,7 +141,7 @@ def make_draft(body: dict, llm, timeout_s: float = 60.0, max_retries: int = 2, p
     grouped = sum(by != NO_GROUPING for i, by in placement.grouping.items() if fields[i].type != TABLE)
     log.info("초안 완료 %s lines=%d unplaced=%d unplaced_lines=%d grouped=%d ms=%d",
              tag, lines, len(unplaced), len(lost_lines), grouped, _ms(t0))
-    return succeeded(request_id, sections, unplaced, lost_lines, extra)
+    return succeeded(request_id, sections, unplaced, lost_lines, extra, corrections)
 
 
 def _correction_tag(prompt: Prompt, c: Correction) -> str:
@@ -170,10 +173,12 @@ def _fallback_tag(count) -> str:
     return f" table_fallback_calls={count}" if count else ""
 
 
-def succeeded(request_id, sections, unplaced, unplaced_lines_=(), extra=None) -> dict:
-    """extra 는 v0.7 요청의 머리글·바닥글. v0.6 요청이면 None 이고 결과에 그 칸이 없다."""
+def succeeded(request_id, sections, unplaced, unplaced_lines_=(), extra=None, corrections=()) -> dict:
+    """extra 는 v0.7 요청의 머리글·바닥글. v0.6 요청이면 None 이고 결과에 그 칸이 없다.
+    corrections 는 교정 목록 (명세 5.11). 교정하지 않았으면 빈 목록이고 칸은 늘 있다."""
     head = {"requestId": request_id, "status": SUCCEEDED, **(extra or {})}
-    return {**head, "sections": sections, "unplaced": unplaced, "unplacedLines": list(unplaced_lines_)}
+    return {**head, "sections": sections, "unplaced": unplaced, "unplacedLines": list(unplaced_lines_),
+            "corrections": list(corrections)}
 
 
 def failed(request_id, code, message) -> dict:

@@ -336,13 +336,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release.sh dev
-  # main 머지마다 정식 버전 (v1.0.0부터 패치 번호 +1). 운영 서버 준비 전이라 이미지는 만들지 않는다
+  # main 머지마다 정식 버전 (v1.0.0부터 패치 번호 +1). 이미지는 만들지 않고 같은 코드의 DEV 이미지를 짝으로 적는다
   release:
     name: 정식 버전 릴리스
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 같은 코드의 dev 이미지가 아직 만들어지는 중이면 최대 15분 기다린다 (release.sh)
+    timeout-minutes: 25
     permissions:
       contents: write
     concurrency:

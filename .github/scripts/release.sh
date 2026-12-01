@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 버전 릴리스 (2026-11-27)
 #   main: 머지마다 정식 버전. 처음 v1.0.0, 그다음 패치 번호만 하나씩 (v1.0.1, v1.0.2 ...)
+#         코드가 똑같은(트리가 같은) dev 사전 릴리스를 찾아 그 DEV 이미지를 "검증 이미지"로 적는다 (2026-12-01).
+#         prod를 켜면 이 digest를 그대로 승격한다. main에만 있는 변경이 있으면 짝이 없어 실패한다
 #   dev:  DEV 이미지마다 <다음 정식 버전>-dev.<순번> 사전 릴리스 (v1.0.1-dev.1, v1.0.1-dev.2 ...)
 #         DEV ECR 이미지에도 같은 버전 태그를 더한다 (배포는 지금처럼 digest로)
 #
@@ -43,12 +45,40 @@ else
   version="v$next-dev.$(( ${last:-0} + 1 ))"
 fi
 
+# main과 트리가 같은 dev 사전 릴리스 (가장 최근 것). 없으면 빈 값
+find_dev_pair() {
+  local tree tag
+  tree=$(git rev-parse "$sha^{tree}")
+  for tag in $(git tag -l 'v*-dev.*' --sort=-creatordate); do
+    if [[ "$(git rev-parse "$tag^{tree}")" == "$tree" ]]; then
+      echo "$tag"
+      return
+    fi
+  done
+}
+
 if [[ -n "${DRY_RUN:-}" ]]; then
   echo "$version"
+  [[ "$mode" == main ]] && echo "dev pair: $(find_dev_pair)"
   exit 0
 fi
 
 image_note=''
+if [[ "$mode" == main && -z "$existing" ]]; then
+  # dev CI가 아직 이미지를 만들고 있을 수 있어 기다린다 (30초씩 PAIR_WAIT_ATTEMPTS번)
+  dev_tag=''
+  for _ in $(seq 1 "${PAIR_WAIT_ATTEMPTS:-30}"); do
+    dev_tag=$(find_dev_pair)
+    [[ -n "$dev_tag" ]] && break
+    sleep 30
+    git fetch --quiet --force --tags origin
+  done
+  [[ -n "$dev_tag" ]] || { echo "::error::main과 코드가 같은 dev 사전 릴리스가 없습니다. main에만 있는 변경이 있거나 dev 이미지가 아직 없습니다 (dev를 거쳐 다시 머지하거나, dev CI가 끝난 뒤 이 작업을 다시 실행)" >&2; exit 1; }
+  dev_image=$(gh release view "$dev_tag" --json body -q .body | grep -oE '[a-z0-9./-]+@sha256:[0-9a-f]{64}' | head -n 1 || true)
+  [[ -n "$dev_image" ]] || { echo "::error::$dev_tag 릴리스 본문에 DEV 이미지가 없습니다" >&2; exit 1; }
+  image_note=$(printf '## DEV 검증 이미지\n- 같은 코드로 DEV에서 돌던 버전: [%s](https://github.com/%s/releases/tag/%s)\n- 이미지: `%s`\n- prod를 켜면 다시 빌드하지 않고 이 이미지를 승격한다\n\n' \
+    "$dev_tag" "${GITHUB_REPOSITORY:?}" "$dev_tag" "$dev_image")
+fi
 if [[ "$mode" == dev ]]; then
   result=verified-image/image-result.txt
   repository=$(awk -F= '$1 == "image.repository" {print $2}' "$result")
@@ -62,7 +92,7 @@ fi
 if [[ -z "$existing" ]]; then
   if [[ "$mode" == main ]]; then
     gh release create "$version" --target "$sha" --title "$version" --latest \
-      --generate-notes --notes "운영 서버 준비 전이라 이미지는 만들지 않는다."
+      --generate-notes --notes "$image_note"
   else
     gh release create "$version" --target "$sha" --title "$version" --prerelease --latest=false \
       --generate-notes --notes "$image_note"

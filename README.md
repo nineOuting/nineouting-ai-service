@@ -62,6 +62,7 @@ flowchart LR
 | `summary/agenda_today_summary.py` | 오늘 회의 요약 정리본 조합 (안건별 묶음. 모델을 부르지 않음) |
 | `summary/eval_today_summary.py` | 정리본 정합성 점검 (확정 정답으로 만든 보드로 조합이 맞는지 확인. 모델 호출 없음, 비용 0원) |
 | `summary/eval_agenda_offtopic.py` | 주제 변경 감지 평가 (오경보 확인은 비용 0, 제목 점검은 유료 옵션) |
+| `summary/eval_ragas_summary.py` | 저장한 안건 요약 결과를 ragas Faithfulness로 다시 채점 (문장별 인용 충실도, 안건별 핵심 포함). 여러 버전을 한 번에 비교. `--dry-run`은 비용 0, 채점은 유료 옵션. 의존성은 `requirements-eval.txt` |
 | `summary/input_adapter.py` | 입력 변환 (전사 줄, 안건 목록, 고친 분류) |
 | `minutes/` | 회의록 초안 (접수 주소, 대기열·작업자, 칸 배치). 설명은 `minutes/README.md` |
 | `docs/api/input-contract.md` | **백엔드 → AI 서비스 입력 형식** (필드, 규칙, 협의 상태) |

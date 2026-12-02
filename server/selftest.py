@@ -2356,6 +2356,121 @@ def test_parallel_runs_concurrently():
     assert kinds.count(("start", "board")) == 1, "보드는 한 번만"
 
 
+def test_idle_flush_config():
+    from .service import idle_flush_from_env
+    assert idle_flush_from_env({}) == 0 and idle_flush_from_env({"AGENDA_IDLE_FLUSH_SEC": " "}) == 0, "기본은 꺼짐"
+    assert idle_flush_from_env({"AGENDA_IDLE_FLUSH_SEC": "0"}) == 0 and idle_flush_from_env({"AGENDA_IDLE_FLUSH_SEC": " 15 "}) == 15
+    assert idle_flush_from_env({"AGENDA_IDLE_FLUSH_SEC": "600"}) == 600
+    for bad in ("-1", "601", "1.5", "x"):
+        try:
+            idle_flush_from_env({"AGENDA_IDLE_FLUSH_SEC": bad})
+            raise SystemExit(f"잘못된 AGENDA_IDLE_FLUSH_SEC 를 못 잡음: {bad}")
+        except ConfigError:
+            pass
+
+
+def _idle_wait(cond, sec=5):
+    deadline = time.time() + sec
+    while time.time() < deadline and not cond():
+        time.sleep(0.02)
+    return cond()
+
+
+def _idle_start(mid, **kw):
+    """줄 5개를 처리해 두고, 마지막에 안건 1의 결정 줄 하나를 더 보낸 회의 (새 줄 1개라 평소에는 기다린다)."""
+    reg, path, send, boards, pub = leftover_meeting(mid, **kw)
+    send([lo_line(1, "배포 일정 이야기 1번"), lo_line(2, "배포 일정 이야기 2번"), lo_line(3, "배포 일정 이야기 3번")])
+    send([lo_line(4, "예산 배분 이야기 4번"), lo_line(5, "예산 배분 이야기 5번")])
+    send([lo_line(6, "배포 일정은 목요일로 하기로 확정")])
+    return reg, path, send, boards, pub
+
+
+def test_idle_flush_off_by_default():
+    """끄면(기본) 조용해도, 일시정지해도 아무것도 하지 않는다 (예전 동작). 대기 중인 결정 줄은 다음 줄이 올 때까지 그대로다."""
+    reg, path, _send, boards, pub = _idle_start(181)
+    assert by_agenda(boards()[-1], 101)["status"] == "DISCUSSING"
+    n = len(boards())
+    reg.receive_event(path, {"meetingId": 181, "event": "pause", "atMs": 30000})
+    time.sleep(0.5)
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert len(boards()) == n and by_agenda(boards()[-1], 101)["status"] == "DISCUSSING" and reg.status(path)["idleFlushes"] == 0
+    assert reg.idle_flush_sec == 0
+
+
+def test_idle_flush_silence():
+    """켜면 줄이 안 오는 동안 대기를 건너뛰고 한 번 처리한다. 같은 상태에서는 되풀이하지 않고, 새 줄이 오면 다시 한다."""
+    reg, path, send, boards, pub = _idle_start(182, idle_flush_sec=0.2)
+    assert _idle_wait(lambda: reg.status(path)["idleFlushes"] == 1), reg.status(path)
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert by_agenda(boards()[-1], 101)["status"] == "DECIDED", "조용한 동안 방금 나온 결정이 반영된다"
+    assert any(6 in x["evidenceSeqs"] for x in by_agenda(boards()[-1], 101)["summary"]), "요약에도 반영된다"
+    n, calls = len(boards()), reg.status(path)["agendaStatus"]["calls"]
+    time.sleep(0.7)
+    assert reg.wait_idle(path) and pub.wait_idle()
+    st = reg.status(path)
+    assert st["idleFlushes"] == 1 and len(boards()) == n and st["agendaStatus"]["calls"] == calls, "새 줄이 없으면 다시 하지 않는다"
+    send([lo_line(7, "예산 배분 이야기 7번")])                       # 새 줄 1개: 다시 기다리는 상태가 된다
+    assert _idle_wait(lambda: reg.status(path)["idleFlushes"] == 2)
+    assert reg.wait_idle(path) and reg.status(path)["errors"] == 0
+    reg.receive_event(path, {"meetingId": 182, "event": "end", "atMs": 60000})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    k = reg.status(path)["idleFlushes"]
+    time.sleep(0.5)
+    assert reg.status(path)["idleFlushes"] == k, "끝난 회의에서는 하지 않는다"
+
+
+def test_idle_flush_pause():
+    """켜면 일시정지 알림을 받자마자 대기를 건너뛴다 (조용함을 기다리지 않는다). 기다리는 줄이 없으면 아무것도 부르지 않는다."""
+    reg, path, send, boards, pub = _idle_start(183, idle_flush_sec=60)
+    assert by_agenda(boards()[-1], 101)["status"] == "DISCUSSING"
+    reg.receive_event(path, {"meetingId": 183, "event": "pause", "atMs": 30000})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert by_agenda(boards()[-1], 101)["status"] == "DECIDED" and reg.status(path)["idleFlushes"] == 1
+    calls = reg.status(path)["agendaStatus"]["calls"]
+    reg.receive_event(path, {"meetingId": 183, "event": "resume", "atMs": 31000})
+    reg.receive_event(path, {"meetingId": 183, "event": "pause", "atMs": 32000})
+    assert reg.wait_idle(path)
+    assert reg.status(path)["idleFlushes"] == 1 and reg.status(path)["agendaStatus"]["calls"] == calls, "기다리는 것이 없으면 건너뛴다"
+    assert reg.status(path)["status"] == "paused" and reg.status(path)["errors"] == 0
+
+
+def test_idle_flush_classify_wait():
+    """분류기의 30초(음성 시간) 대기에 걸린 줄도 조용한 동안 분류한다."""
+    from agenda_classifier import ClassifyCfg
+    sent = []
+    pub = Publisher("http://backend", sender=lambda url, p: (sent.append((url, p)) or (True, False, 200)), board_interval=0)
+    for idle, want in ((0, 0), (0.2, 3)):
+        reg = Registry(cfg_from_env({}), publisher=pub, classify_cfg=ClassifyCfg(refresh_sec=30), idle_flush_sec=idle)
+        mid = 184 if not idle else 185
+        path = str(mid)
+        reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+        reg.receive_agendas(path, dict(load("agendas-with-attendees-put.json"), meetingId=mid))
+        reg.receive_batch(path, {"meetingId": mid, "batch": 1, "lines": [lo_line(1, "배포 일정 이야기 1번"), lo_line(2, "배포 일정 이야기 2번")], "edits": []})
+        reg.receive_batch(path, {"meetingId": mid, "batch": 2, "lines": [lo_line(3, "배포 일정 이야기 3번")], "edits": []})
+        if idle:
+            assert _idle_wait(lambda: reg.status(path)["agendaClassification"]["classified"] == want), reg.status(path)
+        else:
+            time.sleep(0.5)
+        assert reg.wait_idle(path) and reg.status(path)["agendaClassification"]["classified"] == want, (idle, reg.status(path))
+        assert (reg.status(path)["idleFlushes"] >= 1) == bool(idle) and reg.status(path)["errors"] == 0
+
+
+def test_idle_flush_failure():
+    """조용한 동안 모델 호출이 실패해도 같은 상태에서 되풀이하지 않고, 다른 단계는 계속 돈다."""
+    calls = []
+
+    def boom(user):
+        calls.append(user)
+        raise RuntimeError("모델 실패")
+    reg, path, _send, boards, pub = leftover_meeting(186, status_llm=boom, idle_flush_sec=0.2)
+    _send([lo_line(1, "배포 일정 이야기 1번")])
+    assert _idle_wait(lambda: reg.status(path)["idleFlushes"] == 1)
+    n = len(calls)
+    time.sleep(0.7)
+    assert reg.wait_idle(path) and reg.status(path)["idleFlushes"] == 1 and len(calls) == n, "실패했다고 다시 부르지 않는다"
+    assert by_agenda(boards()[-1], 101)["summary"], "다른 단계(요약)와 보드는 계속 나간다"
+
+
 def test_coalesce_config():
     from .service import coalesce_from_env
     assert coalesce_from_env({}) == 1 and coalesce_from_env({"BATCH_COALESCE_MAX": ""}) == 1
@@ -2759,6 +2874,12 @@ def main():
     test_live_runs_with_classify()
     test_sequential_order_kept()
     test_parallel_isolated()
+    test_idle_flush_config()
+    test_idle_flush_off_by_default()
+    test_idle_flush_silence()
+    test_idle_flush_pause()
+    test_idle_flush_classify_wait()
+    test_idle_flush_failure()
     test_coalesce_config()
     test_coalesce_backlog()
     test_coalesce_isolated()

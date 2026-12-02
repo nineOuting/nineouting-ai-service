@@ -284,6 +284,26 @@ def coalesce_from_env(env=None):
     return n
 
 
+IDLE_FLUSH_MAX_SEC = 600
+
+
+def idle_flush_from_env(env=None):
+    """환경변수 AGENDA_IDLE_FLUSH_SEC -> 조용할 때 안건 쪽 대기를 건너뛰고 한 번 처리하기까지의 초. 기본 0(꺼짐, 예전 동작).
+    켜면 (1) 줄 묶음이 이 시간 동안 안 오고 대기 중인 줄이 있을 때, (2) pause 알림을 받았을 때, 분류·상태·요약의 대기를 건너뛰고 한 번 처리한다.
+    시계는 실제 시간이다(음성 시간이 아니라). 같은 상태에서는 한 번만 하고, 새 일감이 오면 다시 할 수 있다."""
+    env = os.environ if env is None else env
+    v = (env.get("AGENDA_IDLE_FLUSH_SEC") or "").strip()
+    if not v:
+        return 0
+    try:
+        n = int(v)
+    except ValueError:
+        raise ConfigError(f"AGENDA_IDLE_FLUSH_SEC 는 0~{IDLE_FLUSH_MAX_SEC} 의 정수여야 함: {v}")
+    if not 0 <= n <= IDLE_FLUSH_MAX_SEC:
+        raise ConfigError(f"AGENDA_IDLE_FLUSH_SEC 는 0~{IDLE_FLUSH_MAX_SEC} 의 정수여야 함: {v}")
+    return n
+
+
 CALL_LIMIT_MAX = 1000
 
 
@@ -383,6 +403,8 @@ class MeetingState:
         self.err_lock = threading.Lock()     # 단계를 동시에 돌릴 때 errors 를 안전하게 올린다
         self.version = 0                    # 백엔드로 보낸 요약의 마지막 version
         self.last_sig = None                # 마지막으로 보낸 요약의 내용 (같으면 다시 보내지 않음)
+        self.idle_done = False              # 지금 상태에서 조용한 때 처리를 이미 했나 (새 일감이 오면 다시 False)
+        self.idle_flushes = 0               # 조용하거나 일시정지라 대기를 건너뛴 횟수 (상태 조회용)
 
 
 class Registry:
@@ -390,7 +412,7 @@ class Registry:
                  summarize_cfg=None, summarize_llm=None, status_cfg=None, status_llm=None,
                  opinion_cfg=None, opinion_llm=None, todo_cfg=None, todo_llm=None, offtopic_cfg=None, offtopic_llm=None,
                  parallel=None, coalesce_max=None, terms_cfg=None, terms_llm=None, terms_glossary=None,
-                 retain_sec=None, clock=None, call_limit=None):
+                 retain_sec=None, clock=None, call_limit=None, idle_flush_sec=None):
         self.cfg = cfg
         self.llm = llm                      # 시험용: 모델 호출 대신 쓸 함수
         self.publisher = publisher
@@ -423,6 +445,7 @@ class Registry:
         self.meetings = {}
         self.retain_sec = retain_from_env(self.env) if retain_sec is None else int(retain_sec)   # 끝난 회의를 남겨 두는 시간 (0 이면 정리 안 함)
         self.clock = clock or time.monotonic
+        self.idle_flush_sec = idle_flush_from_env(self.env) if idle_flush_sec is None else idle_flush_sec   # 조용하거나 일시정지면 이 초 뒤 대기를 건너뛴다 (0 이면 끔)
         self.evicted = {}                   # 정리한 회의 번호 -> 정리한 시각. 번호만 남긴다 (상한 EVICTED_MAX 개)
         self.lock = threading.Lock()
 
@@ -527,6 +550,9 @@ class Registry:
                 m.status = "running"
             elif name == "pause":
                 m.status = "paused"
+                if self.idle_flush_sec:                          # 일시정지하면 기다리던 줄을 바로 처리한다 (다음 줄이 안 온다)
+                    m.queue.put(("idle", None))
+                    self._ensure_worker(m)
             elif name == "end":
                 m.status = "ended"
                 m.queue.put(("end", ev))
@@ -694,7 +720,15 @@ class Registry:
     def _run(self, m):
         carry = None                                             # 묶음을 모으다 만난 다른 일감(종료, 틱 등). 다음 차례에 먼저 처리한다
         while True:
-            kind, payload = carry if carry is not None else m.queue.get()
+            if carry is not None:
+                kind, payload = carry
+            else:
+                try:
+                    kind, payload = m.queue.get(timeout=self.idle_flush_sec or None)   # 0(꺼짐)이면 기다리기만 한다
+                except queue.Empty:                              # 조용함: 대기 중인 줄이 있으면 한 번 처리할 일감을 넣는다
+                    if not m.idle_done and m.status in ("running", "paused") and self._waiting(m):
+                        m.queue.put(("idle", None))
+                    continue
             carry = None
             batches = [payload] if kind == "batch" else []
             # 대기열에 줄 묶음이 밀려 있으면 최대 coalesce_max 개까지 모아 한 번에 처리한다. 순서는 지키므로 다른 일감을 만나면 거기서 멈춘다
@@ -734,11 +768,20 @@ class Registry:
                         self._step(m, "classify", lambda: self._classify(m, end_ms=payload["at_ms"], final=True))
                         self._agenda_steps(m, final=True)
                     self._with_live(m, "end", finish_summary, classify_and_steps)
+                elif kind == "idle":
+                    m.idle_done = True                           # 같은 상태에서 되풀이하지 않는다 (모델이 실패해도 새 줄이 올 때까지 다시 하지 않는다)
+                    if self._waiting(m):
+                        m.idle_flushes += 1
+                        log.info("조용하거나 일시정지라 대기를 건너뛰고 처리 meeting=%s", m.meeting_id)
+                        self._step(m, "classify", lambda: self._classify(m, flush=True))
+                        self._agenda_steps(m, flush=True)
                 elif kind in ("tick", "flush"):
                     flush = m.leftover.take_flush() if kind == "flush" else False   # 종료 버튼: 대기를 건너뛰고 한 번 돌린다 (AI-07)
                     self._step(m, "classify", lambda: self._classify(m, flush=flush))
                     self._agenda_steps(m, flush=flush)
             finally:
+                if kind != "idle":
+                    m.idle_done = False                          # 새 일감을 처리했다
                 for _ in range(len(batches) if kind == "batch" else 1):
                     m.queue.task_done()                              # 가져온 일감 수만큼 (다음으로 넘긴 carry 는 그때 센다)
             if kind == "end":
@@ -747,6 +790,19 @@ class Registry:
                     if carry is None and m.queue.empty():
                         m.worker = None                              # 끝난 회의의 일꾼은 쉬러 간다 (뒤늦게 일감이 오면 _ensure_worker 가 다시 띄운다)
                         return
+
+    @staticmethod
+    def _waiting(m):
+        """안건 쪽에서 기다리는 줄이 있는가: 아직 분류하지 않은 줄(분류기), 새 줄 1개라 미룬 상태 판정·안건 요약."""
+        c = m.classifier
+        with c.lock:
+            if c.pending and c.agendas and not c.halted:
+                return True
+        for part in (m.status_judge, m.agenda_summarizer):
+            with part.lock:
+                if any(st.get("wait_since") is not None for st in part.ag.values()):
+                    return True
+        return False
 
     @staticmethod
     def _each(fn, items):
@@ -977,6 +1033,7 @@ class Registry:
                 "warnings": m.warnings,
                 "errors": m.errors,
                 "queued": m.queue.qsize(),
+                "idleFlushes": m.idle_flushes,
                 "llmCalls": m.summarizer.calls,
                 "provider": self.cfg.provider,
                 "summaryVersion": m.version,

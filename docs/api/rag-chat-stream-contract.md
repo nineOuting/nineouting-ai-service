@@ -137,6 +137,53 @@ meeting-service가 화면과 ai-service 사이에서 할 일이다. 화면 쪽 �
 - `done` 없이 끊기면 `failed`로 보고 저장하지 않는다.
 - 다음 질문의 `history`에 담는 답도 지금처럼 저장한 `done.answer`다.
 
+### 7.1 화면과 meeting-service 사이
+
+meeting-service가 정한 화면 쪽 주소와 이벤트다. 지금 있는 `POST /api/meetings/{meetingId}/chat`(한 번에 답하기)과 `GET /api/meetings/{meetingId}/chat`(내 대화)은 그대로 둔다.
+
+| 메서드 | 주소 | 요청 본문 | 응답 |
+|---|---|---|---|
+| `POST` | `/api/meetings/{meetingId}/chat/stream` | `{"query": "..."}` (1,000자까지, 지금 `POST /chat`과 같음) | 아래 표 |
+
+| 경우 | 응답 |
+|---|---|
+| 입력 오류 (빈 질문, 1,000자 넘음) | `400` JSON 오류 (지금과 같음) |
+| 회의 참석자가 아님 | `403` JSON 오류, `NOT_MEETING_ATTENDEE` |
+| 진행 중인 회의가 아님 | `409` JSON 오류, `MEETING_NOT_IN_PROGRESS` |
+| 그 밖 | `200`, `Content-Type: text/event-stream` |
+
+- 인증은 다른 API와 같이 `Authorization: Bearer` 헤더다. 브라우저의 `EventSource`는 POST와 헤더를 쓸 수 없으므로 `fetch`로 받아 본문을 조금씩 읽는다.
+- ai-service가 거절하거나(`400`, `503`) 응답하지 않아도 화면에는 `200` 스트림으로 답하고 `done`의 `failed`로 알린다. 지금 `POST /chat`이 AI 실패를 `200` + `failed`로 알리는 것과 같다.
+
+200 본문:
+
+```
+event:delta
+data:{"text":"디자인 시안은 다음 주 수요일까지 "}
+
+:ping
+
+event:delta
+data:{"text":"다시 보기로 했어요 [1]."}
+
+event:done
+data:{"status":"answered","errorCode":null,"question":{"messageId":41,"role":"USER","text":"시안 언제까지 다시 보기로 했지?",...},"answer":{"messageId":42,"role":"ASSISTANT","text":"디자인 시안은 다음 주 수요일까지 다시 보기로 했어요 [1].","status":"answered","basis":"sources","citations":[...],"createdAt":"..."}}
+
+```
+
+| 이벤트 | 횟수 | `data` | 화면이 할 일 |
+|---|---|---|---|
+| `delta` | 0번 이상 | `{"text": "..."}` (ai-service의 `delta` 그대로) | 앞 조각 뒤에 이어 붙여 보여 준다 |
+| 주석 줄 `:ping` | 0번 이상 | 없음 | 무시한다. ai-service의 `: ping`을 그대로 넘긴 것이다. 앞단 ALB의 유휴 시간 제한(60초)에 끊기지 않게 하는 용도다 |
+| `done` | 정확히 1번, 맨 끝 | 지금 `POST /chat` 응답의 `data`와 **같은 모양** (`status`, `errorCode`, `question`, `answer`) | 3.2에 따라 흘러나온 글을 그대로 두거나, `answer.text`로 바꾸거나, 거둔다. 받은 뒤 연결이 닫힌다 |
+
+- `answered`, `no_result`이면 `question`, `answer`에 저장한 대화(`messageId` 포함)가 들어 있다. 화면은 흘러나온 글 대신 `answer.text`를 대화 목록에 둔다.
+- `failed`이면 저장하지 않고 `question`, `answer`가 `null`이다. `errorCode`: `llm_failed`, `llm_timeout`, `unavailable` (ai-service가 거절함, 응답 없음, `done` 없이 끊김, 동시 질문이 많음).
+- 모르는 이벤트 이름은 무시한다. ai-service의 이벤트 중 `delta`, `done`이 아닌 것은 meeting-service가 넘기지 않는다.
+- `done` 없이 연결이 끊기면 `failed`로 보고 다시 묻게 한다 (저장 여부는 `GET /chat`으로 확인한다).
+- 화면이 연결을 끊으면 meeting-service는 ai-service 연결도 닫고 저장하지 않는다. 다음 글(조각이나 `:ping`)을 보내다 실패할 때 알아채므로 늦어도 약 10초 걸린다.
+- meeting-service는 최대 70초 뒤 스트림을 닫는다 (ai-service 60초 + 여유).
+
 ## 8. 지킬 것
 
 챗봇 명세 7장과 같다. 더하는 것:

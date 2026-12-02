@@ -2,7 +2,8 @@
 # 버전 릴리스 (2026-11-27)
 #   main: 머지마다 정식 버전. 처음 v1.0.0, 그다음 패치 번호만 하나씩 (v1.0.1, v1.0.2 ...)
 #         코드가 똑같은(트리가 같은) dev 사전 릴리스를 찾아 그 DEV 이미지를 "검증 이미지"로 적는다 (2026-12-01).
-#         prod를 켜면 이 digest를 그대로 승격한다. main에만 있는 변경이 있으면 짝이 없어 실패한다
+#         main에만 있는 변경이 있으면 짝이 없어 진행되지 않는다. 짝이 아직 없으면 기다리지 않고 끝내고,
+#         같은 코드의 dev release가 끝날 때 main release를 다시 부른다 (2026-12-02, 늦게 끝나는 쪽이 이어서 처리)
 #         2026-12-02부터 정식 릴리스 때만 서버(DEV, 지금의 운영 서버)에 배포한다. release 작업이 이 버전으로 배포 PR을 만든다
 #   dev:  배포하지 않는다. DEV 이미지마다 <다음 정식 버전>-dev.<순번> 사전 릴리스 (v1.0.1-dev.1, v1.0.1-dev.2 ...)
 #         DEV ECR 이미지에도 같은 버전 태그를 더한다 (배포는 지금처럼 digest로)
@@ -66,15 +67,14 @@ fi
 
 image_note=''
 if [[ "$mode" == main && -z "$existing" ]]; then
-  # dev CI가 아직 이미지를 만들고 있을 수 있어 기다린다 (30초씩 PAIR_WAIT_ATTEMPTS번)
-  dev_tag=''
-  for _ in $(seq 1 "${PAIR_WAIT_ATTEMPTS:-30}"); do
-    dev_tag=$(find_dev_pair)
-    [[ -n "$dev_tag" ]] && break
-    sleep 30
-    git fetch --quiet --force --tags origin
-  done
-  [[ -n "$dev_tag" ]] || { echo "::error::main과 코드가 같은 dev 사전 릴리스가 없습니다. main에만 있는 변경이 있거나 dev 이미지가 아직 없습니다 (dev를 거쳐 다시 머지하거나, dev CI가 끝난 뒤 이 작업을 다시 실행)" >&2; exit 1; }
+  # 기다리지 않는다 (2026-12-02). 짝이 아직 없으면 그냥 끝내고, 같은 코드의 dev release가 끝날 때 main release를 다시 부른다
+  dev_tag=$(find_dev_pair)
+  if [[ -z "$dev_tag" ]]; then
+    msg="main과 코드가 같은 dev 사전 릴리스가 아직 없습니다. dev CI가 끝나면 이어서 정식 릴리스와 배포를 합니다 (dev CI가 실패했거나 main에만 있는 변경이 있으면 진행되지 않음)"
+    echo "::notice::$msg"
+    echo "### 정식 릴리스 대기: $msg" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+    exit 0
+  fi
   dev_image=$(gh release view "$dev_tag" --json body -q .body | grep -oE '[a-z0-9./-]+@sha256:[0-9a-f]{64}' | head -n 1 || true)
   [[ -n "$dev_image" ]] || { echo "::error::$dev_tag 릴리스 본문에 DEV 이미지가 없습니다" >&2; exit 1; }
   image_note=$(printf '## DEV 검증 이미지\n- 같은 코드로 DEV에서 돌던 버전: [%s](https://github.com/%s/releases/tag/%s)\n- 이미지: `%s`\n- prod를 켜면 다시 빌드하지 않고 이 이미지를 승격한다\n\n' \
@@ -129,4 +129,17 @@ if [[ "$mode" == dev ]]; then
     echo "### $version"
     echo "- 이미지: \`$repository@$digest\`"
   } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+  # main이 이미 이 코드인데 정식 릴리스가 없으면(main이 먼저 머지되어 짝 없이 끝난 경우) main release를 다시 부른다
+  # main을 못 받아오면(브랜치가 없는 등) 넘어간다
+  if git fetch --quiet --force origin main 2>/dev/null; then
+    main_sha=$(git rev-parse origin/main)
+    if [[ "$(git rev-parse "$main_sha^{tree}")" == "$(git rev-parse "$sha^{tree}")" ]] \
+        && ! git tag --points-at "$main_sha" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+      workflow=${GITHUB_WORKFLOW_REF:?}
+      workflow=${workflow%@*}
+      gh workflow run "${workflow##*/}" --ref main
+      echo "main release 다시 실행: ${workflow##*/} (main $main_sha)"
+    fi
+  fi
 fi

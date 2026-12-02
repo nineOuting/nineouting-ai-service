@@ -3,8 +3,9 @@ name: image
 jobs:
   build:
     # main push는 테스트를 다시 돌리지 않는다. 정식 릴리스는 코드 트리가 같은 dev 사전 릴리스(그 dev CI의 테스트, 이미지 검증 통과)를
-    # 찾아야만 진행되므로 같은 코드의 테스트 결과가 이미 있다 (2026-12-02, SCRUM-476). PR과 dev push는 그대로 돈다
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    # 찾아야만 진행되므로 같은 코드의 테스트 결과가 이미 있다 (2026-12-02, SCRUM-476). PR과 dev push는 그대로 돈다.
+    # main 수동 실행(dev release가 다시 부름)도 같다
+    if: github.ref != 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -277,9 +278,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: write
       id-token: write
     concurrency:
-      group: release-${{ github.repository }}
+      group: dev-release-${{ github.repository }}
       cancel-in-progress: false
     env:
       AWS_REGION: ap-northeast-2
@@ -306,15 +308,15 @@ jobs:
   # 그 이미지로 서버 배포 PR을 만든다 (2026-12-02, SCRUM-476: 정식 릴리스 때만 배포)
   release:
     name: 정식 버전 릴리스
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    # 같은 코드의 dev 이미지가 아직 만들어지는 중이면 최대 15분 기다린다 (release.sh)
-    timeout-minutes: 25
+    # 기다리지 않는다. 같은 코드의 dev 이미지가 아직 없으면 그냥 끝내고, dev release가 끝날 때 이 작업을 다시 부른다 (release.sh)
+    timeout-minutes: 10
     permissions:
       contents: write
       actions: read
     concurrency:
-      group: release-${{ github.repository }}
+      group: release-main-${{ github.repository }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -326,6 +328,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release.sh main
       - name: 배포 도구 받기
+        if: steps.release.outputs.version != ''
         uses: actions/checkout@v4
         with:
           repository: nineOuting/nineouting-infra
@@ -334,6 +337,7 @@ jobs:
           token: ${{ secrets.DEV_GITOPS_TOKEN }}
           persist-credentials: false
       - name: 정식 릴리스 배포 PR
+        if: steps.release.outputs.version != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
           DEV_GITOPS_TOKEN: ${{ secrets.DEV_GITOPS_TOKEN }}

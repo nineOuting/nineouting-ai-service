@@ -265,43 +265,6 @@ jobs:
             ecr-manifest-raw.json
           if-no-files-found: error
           retention-days: 30
-  dev-gitops:
-    name: Create verified AI DEV image PR
-    needs: dev-ecr
-    if: github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    concurrency:
-      group: dev-gitops-${{ github.repository }}
-      cancel-in-progress: false
-    steps:
-      - name: Check GitOps token registration
-        env:
-          DEV_GITOPS_TOKEN: ${{ secrets.DEV_GITOPS_TOKEN }}
-        run: |
-          if [ -z "$DEV_GITOPS_TOKEN" ]; then
-            echo '::error::Register DEV_GITOPS_TOKEN with infra Contents/Pull requests write access'
-            exit 1
-          fi
-      - name: Checkout infrastructure promotion tool
-        uses: actions/checkout@v4
-        with:
-          repository: nineOuting/nineouting-infra
-          ref: dev
-          token: ${{ secrets.DEV_GITOPS_TOKEN }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: dev-ecr-image-${{ github.run_id }}-${{ github.run_attempt }}
-          path: verified-image
-      - name: Create verified AI values PR
-        run: python3 scripts/dev/promote-image.py
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          DEV_GITOPS_TOKEN: ${{ secrets.DEV_GITOPS_TOKEN }}
   # 버전 릴리스 (2026-11-27). DEV 이미지마다 <다음 정식 버전>-dev.<순번> 사전 릴리스, ECR 이미지에도 같은 태그
   dev-release:
     name: DEV 버전 릴리스
@@ -336,7 +299,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release.sh dev
-  # main 머지마다 정식 버전 (v1.0.0부터 패치 번호 +1). 이미지는 만들지 않고 같은 코드의 DEV 이미지를 짝으로 적는다
+  # main 머지마다 정식 버전 (v1.0.0부터 패치 번호 +1). 이미지는 만들지 않고 같은 코드의 DEV 이미지를 짝으로 적고,
+  # 그 이미지로 서버 배포 PR을 만든다 (2026-12-02, SCRUM-476: 정식 릴리스 때만 배포)
   release:
     name: 정식 버전 릴리스
     needs: build
@@ -346,6 +310,7 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: write
+      actions: read
     concurrency:
       group: release-${{ github.repository }}
       cancel-in-progress: false
@@ -354,9 +319,24 @@ jobs:
         with:
           fetch-depth: 0
       - name: 정식 릴리스
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release.sh main
+      - name: 배포 도구 받기
+        uses: actions/checkout@v4
+        with:
+          repository: nineOuting/nineouting-infra
+          ref: dev
+          path: infra-tools
+          token: ${{ secrets.DEV_GITOPS_TOKEN }}
+          persist-credentials: false
+      - name: 정식 릴리스 배포 PR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEV_GITOPS_TOKEN: ${{ secrets.DEV_GITOPS_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.version }}
+        run: python3 infra-tools/scripts/dev/promote-image.py
 'on':
   push:
     branches:

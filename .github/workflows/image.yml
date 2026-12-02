@@ -1,49 +1,11 @@
-# ai-service 이미지를 만들어 GHCR(ghcr.io/nineouting/nineouting-ai-service)에 올림. STT 레포의 image.yml 을 바탕으로 함
-# 같은 조직 레포라 따로 받을 자격증명이 없고, 아래 permissions와 기본 GITHUB_TOKEN이면 됨.
-#
-# 플랫폼: linux/amd64(테스트용)와 linux/arm64(CN팀 노드)를 각자의 빌드 서버에서 만들고, 하나의 태그로 묶음.
-#         받는 쪽은 자기 CPU에 맞는 이미지를 자동으로 받음 (일부러 고르려면 docker pull --platform linux/amd64 ...)
-# 태그: develop 푸시 -> develop + 커밋 SHA (STT·백엔드 서비스 레포와 같은 모양)
-#       릴리스 git 태그(v<major>.<minor>.<patch>, 예: v0.1.0) 푸시 -> 같은 이름 + 커밋 SHA (develop 은 옮기지 않음)
-# 끌어 쓰기: docker pull ghcr.io/nineouting/nineouting-ai-service:develop
-#            docker pull ghcr.io/nineouting/nineouting-ai-service:v0.1.0
-#
-# 옛 이미지 정리(delete-package-versions)는 두지 않음: 묶음 안쪽 플랫폼 이미지가 GHCR에서 "태그 없는 버전"으로 보여
-# 태그 없는 버전을 지우면 develop 이미지가 깨짐. 공개 패키지라 저장 공간 비용은 없음
+# Build and verify locally, then publish directly to DEV ECR.
 name: image
-
-on:
-  push:
-    branches: [develop]
-    # 릴리스 태그: git tag v0.1.0 && git push origin v0.1.0 (태그 푸시에는 아래 paths 조건이 적용되지 않음)
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
-    paths:
-      - 'summary/**'
-      - 'server/**'
-      - 'rag/**'
-      - 'minutes/**'
-      - 'requirements.txt'
-      - 'Dockerfile'
-      - '.dockerignore'
-      - '.github/workflows/image.yml'
-  pull_request:
-    paths:
-      - 'summary/**'
-      - 'server/**'
-      - 'rag/**'
-      - 'minutes/**'
-      - 'requirements.txt'
-      - 'Dockerfile'
-      - '.dockerignore'
-      - '.github/workflows/image.yml'
-  workflow_dispatch:
-
-env:
-  IMAGE: ghcr.io/nineouting/nineouting-ai-service   # GHCR 주소는 소문자만 받음 (조직 이름은 nineOuting)
-
 jobs:
-  # 플랫폼마다 그 CPU의 빌드 서버에서 만듦 (에뮬레이터보다 빠름)
   build:
+    # main push는 테스트를 다시 돌리지 않는다. 정식 릴리스는 코드 트리가 같은 dev 사전 릴리스(그 dev CI의 테스트, 이미지 검증 통과)를
+    # 찾아야만 진행되므로 같은 코드의 테스트 결과가 이미 있다 (2026-12-02, SCRUM-476). PR과 dev push는 그대로 돈다.
+    # main 수동 실행(dev release가 다시 부름)도 같다
+    if: github.ref != 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -57,61 +19,63 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v4
-
-      - uses: docker/setup-buildx-action@v3
-
-      # pull_request에서는 만들어만 보고 올리지 않음 (고치는 중에 이미지가 쌓이지 않게)
-      - name: GHCR 로그인
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - name: Trivy Dockerfile 보안 설정 검사
+        if: matrix.platform == 'linux/amd64'
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_CONFIG: /dev/null
+          TRIVY_IGNOREFILE: /dev/null
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # pull_request: 올리지 않고 이 빌드 서버의 docker 에 넣어(load) 아래에서 크기를 재고 모델을 확인함
-      - name: 만들기 (PR)
-        if: github.event_name == 'pull_request'
+          version: v0.76.2
+          scan-type: config
+          scan-ref: Dockerfile
+          format: json
+          output: trivy-config-report.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: '0'
+      - name: Trivy 설정 차단 기준 확인
+        if: matrix.platform == 'linux/amd64'
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          data = json.loads(Path('trivy-config-report.json').read_text())
+          findings = [m for r in (data.get('Results') or []) for m in (r.get('Misconfigurations') or [])]
+          counts = {level: sum(m.get('Severity') == level for m in findings) for level in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')}
+          print('Trivy config findings: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('### Trivy Dockerfile/config scan\n\n' + '\n'.join(f'- {k}: {v}' for k, v in counts.items()) + '\n')
+          sys.exit(1 if counts['CRITICAL'] or counts['HIGH'] else 0)
+          PY
+      - name: 보안 검사 결과 보관 - Dockerfile/config
+        if: always() && matrix.platform == 'linux/amd64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-config-report
+          path: trivy-config-report.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Test ECR publish failure paths (offline)
+        run: python3 .github/scripts/test_publish_dev_ecr.py
+      - uses: docker/setup-buildx-action@v3
+      - name: Build local image
+        id: build_local_image
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: ${{ matrix.platform }}
           load: true
-          tags: ${{ env.IMAGE }}:pr-${{ matrix.pair }}
+          tags: nineouting-verified:local
           cache-from: type=gha,scope=${{ matrix.pair }}
           cache-to: type=gha,scope=${{ matrix.pair }},mode=max
-
-      # develop: 태그 없이 digest 로만 올리고, 아래 merge 에서 두 플랫폼을 하나의 태그로 묶음
-      - name: 만들어서 올리기 (digest)
-        id: push
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.pair }}
-          cache-to: type=gha,scope=${{ matrix.pair }},mode=max
-
       - name: 확인할 이미지
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "REF=${IMAGE}:pr-${{ matrix.pair }}" >> "$GITHUB_ENV"
-          else
-            echo "REF=${IMAGE}@${{ steps.push.outputs.digest }}" >> "$GITHUB_ENV"
-            docker pull "${IMAGE}@${{ steps.push.outputs.digest }}"
-          fi
-
+        run: echo "REF=nineouting-verified:local" >> "$GITHUB_ENV"
       - name: 이미지 크기
         run: |
           size=$(docker image inspect "$REF" --format '{{.Size}}')
           echo "${{ matrix.platform }} 이미지 크기(압축 풀린 상태): $((size / 1000000)) MB (${size} bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      # 네트워크 없이, root 가 아닌 사용자로 이미지 안의 모델을 불러올 수 있는지 확인
       - name: 모델 확인
         run: |
           docker run --rm --network none "$REF" python -c "
@@ -121,8 +85,12 @@ jobs:
           E5Embedder()
           print('모델 확인 uid=%d arch=%s' % (os.getuid(), platform.machine()))
           "
-
-      # 회의록 초안 코드와 마이그레이션 파일이 이미지에 들어갔는지 확인 (DB 에는 붙지 않음)
+      - name: 공용 코드 확인
+        run: |
+          docker run --rm --network none "$REF" python -c "
+          import openai, shared.llm, shared.callback, rag.runtime
+          print('공용 코드 확인 openai', openai.__version__)
+          "
       - name: 회의록 초안 확인
         run: |
           docker run --rm --network none "$REF" python -c "
@@ -132,63 +100,281 @@ jobs:
           assert files, '마이그레이션 파일 없음'
           print('회의록 초안 확인', files)
           "
-
-      - name: digest 넘기기
-        if: github.event_name != 'pull_request'
-        run: |
-          mkdir -p "${{ runner.temp }}/digests"
-          digest="${{ steps.push.outputs.digest }}"
-          touch "${{ runner.temp }}/digests/${digest#sha256:}"
-
-      - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
+      - name: Verify real Docker config archive
+        if: matrix.platform == 'linux/amd64'
+        run: python3 .github/scripts/test_publish_dev_ecr.py -k real_runner
+        env:
+          PUBLISH_REAL_DOCKER: '1'
+          REAL_DOCKER_TEST_IMAGE: nineouting-verified:local
+      - name: Trivy 이미지 취약점 전체 결과
+        if: always() && steps.build_local_image.outcome == 'success'
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_CONFIG: /dev/null
+          TRIVY_IGNOREFILE: /dev/null
         with:
-          name: digests-${{ matrix.pair }}
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
+          version: v0.76.2
+          image-ref: nineouting-verified:local
+          scanners: vuln
+          vuln-type: os,library
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          format: json
+          output: trivy-image-vuln.json
+          exit-code: '0'
+      - name: Trivy 수정 버전이 있는 취약점 검사
+        if: always() && steps.build_local_image.outcome == 'success'
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_CONFIG: /dev/null
+          TRIVY_IGNOREFILE: /dev/null
+        with:
+          version: v0.76.2
+          skip-setup-trivy: true
+          image-ref: nineouting-verified:local
+          scanners: vuln
+          vuln-type: os,library
+          ignore-unfixed: true
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          format: json
+          output: trivy-image-gate.json
+          exit-code: '0'
+      - name: Trivy 이미지 취약점 차단 기준 확인
+        if: always() && steps.build_local_image.outcome == 'success'
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          data = json.loads(Path('trivy-image-vuln.json').read_text())
+          findings = [v for r in (data.get('Results') or []) for v in (r.get('Vulnerabilities') or [])]
+          counts = {level: sum(v.get('Severity') == level for v in findings) for level in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')}
+          print('Trivy image vulnerabilities: ' + ', '.join(f'{k}={v}' for k, v in counts.items()))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('### Trivy image vulnerability scan\n\n' + '\n'.join(f'- {k}: {v}' for k, v in counts.items()) + '\n')
+          gate = json.loads(Path('trivy-image-gate.json').read_text())
+          eligible = [v for r in (gate.get('Results') or []) for v in (r.get('Vulnerabilities') or [])]
+          blocked = [v for v in eligible if v.get('Severity') in ('CRITICAL', 'HIGH')]
+          unfixed = [v for v in findings if not v.get('FixedVersion')]
+          print(f'ignore-unfixed=true: blocking HIGH/CRITICAL={len(blocked)}, unfixed findings retained in full report={len(unfixed)}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f'\n- Gate: ignore-unfixed=true\n- Blocking HIGH/CRITICAL with fixes: {len(blocked)}\n- Unfixed findings in full report: {len(unfixed)}\n')
+          sys.exit(1 if blocked else 0)
+          PY
+      - name: Trivy 이미지 비밀정보 검사
+        if: always() && steps.build_local_image.outcome == 'success'
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_CONFIG: /dev/null
+          TRIVY_IGNOREFILE: /dev/null
+        with:
+          version: v0.76.2
+          skip-setup-trivy: true
+          image-ref: nineouting-verified:local
+          scanners: secret
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          format: json
+          output: trivy-secret-raw.json
+          exit-code: '0'
+      - name: 비밀정보 검사 결과 요약 및 차단
+        if: always() && steps.build_local_image.outcome == 'success'
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          raw = Path('trivy-secret-raw.json')
+          data = json.loads(raw.read_text())
+          findings = [
+              {'target': r.get('Target', ''), 'rule_id': s.get('RuleID', ''), 'category': s.get('Category', ''), 'severity': s.get('Severity', '')}
+              for r in (data.get('Results') or []) for s in (r.get('Secrets') or [])
+          ]
+          Path('trivy-secret-summary.json').write_text(json.dumps({'finding_count': len(findings), 'findings': findings}, indent=2) + '\n')
+          raw.unlink(missing_ok=True)
+          print(f"Trivy image secret findings: {len(findings)} (secret values omitted)")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f"### Trivy image secret scan\n\n- Findings: {len(findings)}\n- Secret values: omitted\n")
+          sys.exit(1 if findings else 0)
+          PY
+      - name: Trivy 검사 결과 보관
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-image-report-${{ matrix.pair }}
+          path: |
+            trivy-image-vuln.json
+            trivy-image-gate.json
+            trivy-secret-summary.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Save exact built image
+        if: matrix.platform == 'linux/amd64' && (github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+        run: docker save nineouting-verified:local | gzip > verified-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'linux/amd64' && (github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+        with:
+          name: verified-image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified-image.tar.gz
           retention-days: 1
-
-  # 두 플랫폼 이미지를 하나의 태그(develop 또는 릴리스 태그, 커밋 SHA)로 묶음
-  merge:
+          if-no-files-found: error
+  dev-ecr:
+    name: Verify and publish DEV ECR image
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
+      id-token: write
+    outputs:
+      image_repository: ${{ steps.publish.outputs.image_repository }}
+      image_digest: ${{ steps.publish.outputs.image_digest }}
+      image_uri: ${{ steps.publish.outputs.image_uri }}
+      image_tag: ${{ steps.publish.outputs.image_tag }}
+    env:
+      AWS_REGION: ap-northeast-2
+      EXPECTED_ACCOUNT: '443845329525'
+      TARGET_IMAGE: 443845329525.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-dev-ai-service
+      LOCAL_IMAGE: nineouting-verified:local
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: ${{ runner.temp }}/digests
-          pattern: digests-*
-          merge-multiple: true
-
+          name: verified-image-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Load verified image
+        run: gunzip -c verified-image.tar.gz | docker load
       - uses: docker/setup-buildx-action@v3
-
-      - name: GHCR 로그인
-        uses: docker/login-action@v3
+      - name: Authenticate to DEV with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 하나의 태그로 묶기
-        working-directory: ${{ runner.temp }}/digests
+          role-to-assume: arn:aws:iam::443845329525:role/nineouting-dev-ai-service-github
+          aws-region: ap-northeast-2
+          role-session-name: gha-ai-${{ github.run_id }}
+      - name: Check DEV account
+        shell: bash
         run: |
-          # 릴리스 태그 푸시는 릴리스 이름과 SHA, develop 푸시는 develop 과 SHA 를 붙임 (릴리스가 develop 을 옮기지 않게)
-          tags=(-t "${IMAGE}:${GITHUB_SHA}")
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tags+=(-t "${IMAGE}:${GITHUB_REF_NAME}")
-          else
-            tags+=(-t "${IMAGE}:develop")
-          fi
-          docker buildx imagetools create \
-            --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            "${tags[@]}" \
-            $(printf "${IMAGE}@sha256:%s " *)
-
-      - name: 두 플랫폼이 들어갔는지 확인
-        run: |
-          docker buildx imagetools inspect "${IMAGE}:${GITHUB_SHA}" | tee inspect.txt
-          grep -q "linux/amd64" inspect.txt && grep -q "linux/arm64" inspect.txt
-          echo "묶음 확인: linux/amd64, linux/arm64" | tee -a "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          account=$(aws sts get-caller-identity --query Account --output text)
+          test "$account" = "$EXPECTED_ACCOUNT"
+          echo "AWS account verified: $account"
+      - name: Login to DEV ECR
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Publish and verify exact local image in DEV ECR
+        id: publish
+        run: bash .github/scripts/publish-dev-ecr.sh
+      - name: Save verified DEV image reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-ecr-image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            image-result.txt
+            ecr-manifest.txt
+            ecr-manifest-raw.json
+          if-no-files-found: error
+          retention-days: 30
+  # 버전 릴리스 (2026-11-27). DEV 이미지마다 <다음 정식 버전>-dev.<순번> 사전 릴리스, ECR 이미지에도 같은 태그
+  dev-release:
+    name: DEV 버전 릴리스
+    needs: dev-ecr
+    if: github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+      id-token: write
+    concurrency:
+      group: dev-release-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ap-northeast-2
+      TARGET_IMAGE: 443845329525.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-dev-ai-service
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: dev-ecr-image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified-image
+      - name: Authenticate to DEV with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::443845329525:role/nineouting-dev-ai-service-github
+          aws-region: ap-northeast-2
+          role-session-name: gha-release-${{ github.run_id }}
+      - name: 버전 태그와 사전 릴리스
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release.sh dev
+  # main 머지마다 정식 버전 (v1.0.0부터 패치 번호 +1). 이미지는 만들지 않고 같은 코드의 DEV 이미지를 짝으로 적고,
+  # 그 이미지로 서버 배포 PR을 만든다 (2026-12-02, SCRUM-476: 정식 릴리스 때만 배포)
+  release:
+    name: 정식 버전 릴리스
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    # 기다리지 않는다. 같은 코드의 dev 이미지가 아직 없으면 그냥 끝내고, dev release가 끝날 때 이 작업을 다시 부른다 (release.sh)
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: release-main-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 정식 릴리스
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release.sh main
+      - name: 배포 도구 받기
+        if: steps.release.outputs.version != ''
+        uses: actions/checkout@v4
+        with:
+          repository: nineOuting/nineouting-infra
+          ref: dev
+          path: infra-tools
+          token: ${{ secrets.DEV_GITOPS_TOKEN }}
+          persist-credentials: false
+      - name: 정식 릴리스 배포 PR
+        if: steps.release.outputs.version != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEV_GITOPS_TOKEN: ${{ secrets.DEV_GITOPS_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.version }}
+        run: python3 infra-tools/scripts/dev/promote-image.py
+'on':
+  push:
+    branches:
+      - develop
+      - main
+    tags:
+      - v[0-9]+.[0-9]+.[0-9]+
+    paths:
+      - summary/**
+      - server/**
+      - rag/**
+      - minutes/**
+      - shared/**
+      - requirements.txt
+      - Dockerfile
+      - collect_runtime.py
+      - .dockerignore
+      - .github/workflows/image.yml
+      - .github/scripts/publish-dev-ecr.sh
+      - .github/scripts/test_publish_dev_ecr.py
+  pull_request:
+    paths:
+      - summary/**
+      - server/**
+      - rag/**
+      - minutes/**
+      - shared/**
+      - requirements.txt
+      - Dockerfile
+      - collect_runtime.py
+      - .dockerignore
+      - .github/workflows/image.yml
+      - .github/scripts/publish-dev-ecr.sh
+      - .github/scripts/test_publish_dev_ecr.py
+  workflow_dispatch: null

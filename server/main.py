@@ -20,6 +20,7 @@ from .service import Registry, ConfigError, AdapterError, BatchOutOfOrder, NotRe
 from .publisher import Publisher
 from .metrics import Metrics, default_readers
 import meeting_summary                      # summary/ 는 service.py 가 경로에 넣어 둔다
+meeting_summary.FALLBACK_ENABLED = True      # 서버만 폴백 모델(LLM_FALLBACK_MODEL)을 쓴다. 평가 스크립트는 쓰지 않는다
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -31,12 +32,15 @@ CORRECTIONS_PATH = "/internal/meetings/{meeting_id}/agenda-corrections"    # 사
 SUMMARY_EDITS_PATH = "/internal/meetings/{meeting_id}/agenda-summary-edits"  # 사람이 고친 요약 문장 (POST)
 ITEM_EDITS_PATH = "/internal/meetings/{meeting_id}/agenda-item-edits"        # 사람이 고친 의견·할 일 (POST)
 DECISION_EDITS_PATH = "/internal/meetings/{meeting_id}/decision-edits"        # 사람이 고친 결정 내용 (POST)
+STATUS_EDITS_PATH = "/internal/meetings/{meeting_id}/status-edits"            # 사용자가 정한 결정할 사항 상태 (POST)
 OFFTOPIC_ACTIONS_PATH = "/internal/meetings/{meeting_id}/off-topic-actions"  # 새 안건 제안을 무시했다는 알림 (POST)
 END_REQUESTS_PATH = "/internal/meetings/{meeting_id}/end-requests"           # 종료 버튼·이어서 논의하기 (POST)
 
 metrics = Metrics(default_readers(os.environ))
 meeting_summary.USAGE_HOOK = metrics.record_token_usage          # 모델을 부를 때마다 토큰 사용량을 지표로 남긴다
 meeting_summary.OPERATION_HOOK = metrics.record_operation     # 호출 시간과 실패 종류를 지표로 남긴다
+meeting_summary.CACHE_HOOK = metrics.record_cache_usage          # 프롬프트 캐시에서 읽은·쓴 입력 토큰 수를 지표로 남긴다
+metrics.watch_call_limiter(meeting_summary.CALL_LIMITER)         # 동시에 나가는 모델 호출 수(in_flight), 기다리는 수(waiting)를 지표로 남긴다
 publisher = Publisher.from_env(os.environ)
 registry = Registry(cfg_from_env(), publisher=publisher)          # 잘못된 설정이면 서버가 뜨지 않는다
 
@@ -158,6 +162,16 @@ def post_summary_edits(meeting_id: str, msg: dict = Body(...)):
 def post_decision_edits(meeting_id: str, msg: dict = Body(...)):
     try:
         return registry.receive_decision_edits(meeting_id, msg)
+    except NotReady as e:
+        return not_ready(str(e))
+    except AdapterError as e:
+        return invalid(str(e))
+
+
+@app.post(STATUS_EDITS_PATH)
+def post_status_edits(meeting_id: str, msg: dict = Body(...)):
+    try:
+        return registry.receive_status_edits(meeting_id, msg)
     except NotReady as e:
         return not_ready(str(e))
     except AdapterError as e:

@@ -6,6 +6,10 @@
 작업 하나의 흐름
   꺼내기 → (처리 전 확인) → 로더 → 나누기 → 임베딩 → store() → 콜백 → 끝내기(payload 비움)
 
+진행률 (SCRUM-339)
+  나누기가 끝나면 (0, 전체 조각 수), 임베딩 묶음마다 (끝난 수, 전체 수)를 문서 행에 적는다. 상태 조회가 이것으로 progress 를 낸다.
+  적기가 실패해도 작업은 계속한다 (진행률은 보조 정보라 이것 때문에 넣기가 실패하면 안 된다). 경고는 작업마다 한 번만
+
 실패 처리
   영구 실패   IngestError (no_text, 형식 오류, 업로드 받기 실패·만료, 업로드 로더 미구현 등) → 재시도 없이 failed 콜백.
              download_failed·url_expired 는 RAG 명세대로 백엔드가 다시 호출한다
@@ -20,18 +24,19 @@ import signal
 import threading
 import time
 
-from .callback import CallbackSender, allowed_hosts_from_env
+from shared.callback import CallbackSender, allowed_hosts_from_env
 from .chunking import split_pieces
 from .config import CHUNK_TOKENS, MAX_DOC_TOKENS
 from .download import UPLOAD_OFF, UploadSettings, fetch, settings_from_env
 from .errors import INTERNAL_ERROR, TOO_LARGE, UNSUPPORTED_FORMAT, IngestError
-from .filetype import DOCX, PDF, XLSX, detect
+from .filetype import DOCX, PDF, TEXT, XLSX, detect
 from .jobs import KEEP_DAYS, claim, cleanup_finished, finish, retry_later
 from .loaders.docx import load_docx
 from .loaders.minutes import load_minutes
 from .loaders.pdf import load_pdf
+from .loaders.plaintext import load_text
 from .loaders.xlsx import load_xlsx
-from .store import StaleJob, is_current, mark_failed, mark_processing, store
+from .store import StaleJob, is_current, mark_failed, mark_processing, set_progress, store
 
 log = logging.getLogger("rag.worker")
 
@@ -61,21 +66,21 @@ class Worker:
         if job is None:
             return False
         started = time.monotonic()
-        tag = f"job={job.id} doc={job.doc_id} version={job.doc_version} attempt={job.attempts} request_id={job.request_id}"
+        tag = f"job={job.id} doc={job.source_type}/{job.doc_id} version={job.doc_version} attempt={job.attempts} request_id={job.request_id}"
 
         if job.attempts > self.max_attempts:          # 멈춘 작업을 다시 잡다 보면 횟수를 넘을 수 있다
             self._fail(job, INTERNAL_ERROR, "시도 횟수 초과", tag)
             return True
-        if not is_current(self.conn, job.doc_id, job.doc_version):
+        if not is_current(self.conn, job.source_type, job.doc_id, job.doc_version):
             finish(self.conn, job.id, "done", "stale")
             log.info("결과 버림(처리 전) %s", tag)
             return True
 
         try:
-            mark_processing(self.conn, job.doc_id, job.doc_version)
+            mark_processing(self.conn, job.source_type, job.doc_id, job.doc_version)
             chunks, vectors = self._prepare(job)
             tokens = sum(c.token_count for c in chunks)
-            count = store(self.conn, job.doc_id, job.doc_version, chunks, vectors, self.embedder.model_id)
+            count = store(self.conn, job.source_type, job.doc_id, job.doc_version, chunks, vectors, self.embedder.model_id)
         except StaleJob:
             finish(self.conn, job.id, "done", "stale")
             log.info("결과 버림(저장 시) %s", tag)
@@ -95,13 +100,15 @@ class Worker:
         return True
 
     def _prepare(self, job):
-        source = job.payload.get("sourceType")
+        source = job.source_type
         if source == "minutes":
             pieces = load_minutes(job.payload.get("minutes")).pieces
         elif source == "upload":
             data = fetch(job.payload.get("fileUrl"), self.upload)
             kind = detect(data)
-            loaders = {PDF: load_pdf, DOCX: load_docx, XLSX: load_xlsx}
+            if kind not in self.upload.formats:
+                raise IngestError(UNSUPPORTED_FORMAT, f"{kind} 형식은 받지 않음 (RAG_UPLOAD_FORMATS)")
+            loaders = {PDF: load_pdf, DOCX: load_docx, XLSX: load_xlsx, TEXT: load_text}
             if kind not in loaders:
                 raise IngestError(UNSUPPORTED_FORMAT, f"{UPLOAD_NOT_READY} ({kind})")
             pieces = loaders[kind](data).pieces
@@ -111,12 +118,29 @@ class Worker:
         tokens = sum(c.token_count for c in chunks)
         if tokens > self.max_doc_tokens:              # 임베딩 시간은 토큰 수에 비례한다. 오래 돌다 실패하지 않게 먼저 막는다
             raise IngestError(TOO_LARGE, f"조각 토큰 {tokens}개, 상한 {self.max_doc_tokens}개")
-        vectors = self.embedder.embed_passages([c.embed_text for c in chunks])
+        progress = self._progress_writer(job)
+        progress(0, len(chunks))
+        vectors = self.embedder.embed_passages([c.embed_text for c in chunks], on_progress=progress)
         return chunks, vectors
+
+    def _progress_writer(self, job):
+        """임베딩 진행을 문서 행에 적는 함수. 실패하면 경고 한 번만 남기고 넘어간다."""
+        warned = False
+
+        def write(done, total):
+            nonlocal warned
+            try:
+                set_progress(self.conn, job.source_type, job.doc_id, job.doc_version, done, total)
+            except Exception as e:
+                if not warned:
+                    warned = True
+                    log.warning("진행률 기록 실패, 작업은 계속 job=%s doc=%s/%s error=%s",
+                                job.id, job.source_type, job.doc_id, type(e).__name__)
+        return write
 
     def _fail(self, job, code, detail, tag):
         last_error = f"{code}: {detail}" if detail else code
-        if not mark_failed(self.conn, job.doc_id, job.doc_version, code):
+        if not mark_failed(self.conn, job.source_type, job.doc_id, job.doc_version, code):
             finish(self.conn, job.id, "done", "stale")    # 그 사이 지워졌거나 새 버전이 왔다
             log.info("결과 버림(실패 기록 시) %s", tag)
             return
@@ -125,9 +149,9 @@ class Worker:
         log.warning("처리 실패 %s code=%s", tag, code)
 
     def _notify(self, job, status, error_code, chunk_count):
-        body = {"docId": job.doc_id, "docVersion": job.doc_version, "status": status,
+        body = {"sourceType": job.source_type, "docId": job.doc_id, "docVersion": job.doc_version, "status": status,
                 "errorCode": error_code, "chunkCount": chunk_count}
-        return self.callback.send(job.payload.get("callbackUrl"), body, job.request_id)
+        return self.callback.send(job.payload.get("callbackUrl"), body, job.request_id, ref=f"doc={job.source_type}/{job.doc_id}")
 
     def run(self, stop: threading.Event, poll_s=POLL_S, cleanup_every_s=CLEANUP_EVERY_S):
         """stop 이 켜질 때까지 반복한다. 처리 중인 작업은 끝까지 마친 뒤 멈춘다."""
@@ -187,7 +211,7 @@ def from_env(env=None, embedder=None):
                          connect_timeout_s=env.get("RAG_DB_CONNECT_TIMEOUT_S", 10))
     if embedder is None:
         embedder = embedder_from_env(env)
-    allowed = allowed_hosts_from_env(env)
+    allowed = allowed_hosts_from_env(env, key="RAG_CALLBACK_ALLOWED_HOSTS")
     if allowed is None:
         log.warning("RAG_CALLBACK_ALLOWED_HOSTS 가 비어 있어 모든 콜백 주소를 허용함 (개발용)")
     return Worker(None, embedder, CallbackSender(allowed=allowed), connect=connect_db, upload=settings_from_env(env),

@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from rag.llm import GeminiLLM, LLMConfigError, LLMError, LLMTimeout, OpenAILLM, make_llm
+from shared.llm import GeminiLLM, LLMConfigError, LLMError, LLMTimeout, OpenAILLM, make_llm
 
 GEMINI_ENV = {"RAG_LLM_PROVIDER": "gemini", "RAG_LLM_MODEL": "gemini-test", "GEMINI_API_KEY": "k" * 20}
 
@@ -20,7 +20,7 @@ GEMINI_ENV = {"RAG_LLM_PROVIDER": "gemini", "RAG_LLM_MODEL": "gemini-test", "GEM
 ])
 def test_설정_오류(env, word):
     with pytest.raises(LLMConfigError) as e:
-        make_llm(env)
+        make_llm(env, "RAG_LLM")
     assert word in str(e.value)
 
 
@@ -28,29 +28,62 @@ def test_설정_오류_메시지에_키_값이_없음(monkeypatch):
     monkeypatch.setitem(sys.modules, "openai", None)        # SDK 가 없는 상태
     secret = "sk-비밀키-값"
     with pytest.raises(LLMConfigError) as e:
-        make_llm({"RAG_LLM_PROVIDER": "openai", "RAG_LLM_MODEL": "m", "OPENAI_API_KEY": secret})
+        make_llm({"RAG_LLM_PROVIDER": "openai", "RAG_LLM_MODEL": "m", "OPENAI_API_KEY": secret}, "RAG_LLM")
     assert "SDK(openai)" in str(e.value) and secret not in str(e.value)
 
 
 def test_GOOGLE_API_KEY_도_받음():
     pytest.importorskip("google.genai")
     llm, timeout_s = make_llm({"RAG_LLM_PROVIDER": "gemini", "RAG_LLM_MODEL": "m", "GOOGLE_API_KEY": "k" * 20,
-                               "RAG_LLM_TIMEOUT_S": "12"})
+                               "RAG_LLM_TIMEOUT_S": "12"}, "RAG_LLM")
     assert llm.name == "gemini" and llm.model == "m" and timeout_s == 12.0
 
 
 def test_gemini_SDK_가_없으면_설정_오류(monkeypatch):
     monkeypatch.setitem(sys.modules, "google.genai", None)
     with pytest.raises(LLMConfigError) as e:
-        make_llm(GEMINI_ENV)
+        make_llm(GEMINI_ENV, "RAG_LLM")
     assert "google-genai" in str(e.value)
 
 
 def test_gemini_클라이언트는_재시도를_끔():
     pytest.importorskip("google.genai")
-    llm, _ = make_llm(GEMINI_ENV)
-    retry = llm._client._api_client._http_options.retry_options
+    llm, _ = make_llm(GEMINI_ENV, "RAG_LLM")
+    retry = llm.inner._client._api_client._http_options.retry_options
     assert retry is not None and retry.attempts == 1
+
+
+# ---- 설정 이름 앞부분 (RAG 와 회의록 초안이 같이 쓴다) ----
+
+OPENAI_KEY = {"OPENAI_API_KEY": "k" * 20}          # 클라이언트만 만들고 부르지는 않는다
+
+
+def test_넘긴_앞부분의_설정만_읽음():
+    pytest.importorskip("openai")
+    env = {**OPENAI_KEY, "RAG_LLM_PROVIDER": "gemini", "RAG_LLM_MODEL": "rag-model", "RAG_LLM_TIMEOUT_S": "5",
+           "MINUTES_LLM_PROVIDER": "openai", "MINUTES_LLM_MODEL": "minutes-model", "MINUTES_LLM_TIMEOUT_S": "42"}
+    llm, timeout_s = make_llm(env, "MINUTES_LLM")
+    assert (llm.name, llm.model, timeout_s) == ("openai", "minutes-model", 42.0)
+
+
+def test_시간_제한_설정_이름과_기본값을_따로_줄_수_있음():
+    _, timeout_s = make_llm({"MINUTES_LLM_TIMEOUT_S": "42", "RAG_LLM_TIMEOUT_S": "5"}, "RAG_LLM",
+                            timeout_key="MINUTES_LLM_TIMEOUT_S")
+    assert timeout_s == 42.0
+    _, timeout_s = make_llm({}, "RAG_LLM", timeout_key="MINUTES_LLM_TIMEOUT_S", default_timeout_s=60.0)
+    assert timeout_s == 60.0
+
+
+@pytest.mark.parametrize("env, timeout_key, message", [
+    ({"MINUTES_LLM_PROVIDER": "nope"}, None, "지원하지 않는 MINUTES_LLM_PROVIDER: nope"),
+    ({"MINUTES_LLM_PROVIDER": "gemini"}, None, "MINUTES_LLM_PROVIDER=gemini 에는 MINUTES_LLM_MODEL 이 필요함"),
+    ({"MINUTES_LLM_TIMEOUT_S": "x"}, None, "MINUTES_LLM_TIMEOUT_S 는 숫자여야 함"),
+    ({"OTHER_TIMEOUT_S": "0"}, "OTHER_TIMEOUT_S", "OTHER_TIMEOUT_S 는 0보다 커야 함"),
+])
+def test_오류_메시지는_넘긴_설정_이름으로(env, timeout_key, message):
+    with pytest.raises(LLMConfigError) as e:
+        make_llm(env, "MINUTES_LLM", timeout_key=timeout_key)
+    assert message in str(e.value)
 
 
 # ---- Gemini (가짜 클라이언트) ----
@@ -146,6 +179,14 @@ def test_openai_답과_토큰과_시간_제한():
     assert client.calls[0]["messages"] == [{"role": "system", "content": "시스템"}, {"role": "user", "content": "사용자"}]
 
 
+def test_openai_생각하는_양은_줄_때만_넘긴다():
+    client = FakeOpenAI(openai_reply("답"))
+    llm = OpenAILLM("gpt-test", "k", client=client)
+    llm.generate("s", "u", 1)
+    llm.generate("s", "u", 1, effort="low")
+    assert "reasoning_effort" not in client.calls[0] and client.calls[1]["reasoning_effort"] == "low"
+
+
 @pytest.mark.parametrize("error, timeout", [(APITimeoutError("느림"), True), (RuntimeError("RateLimit 흉내"), False)])
 def test_openai_예외_변환(error, timeout):
     with pytest.raises(LLMError) as e:
@@ -156,3 +197,65 @@ def test_openai_예외_변환(error, timeout):
 def test_openai_빈_응답은_실패():
     with pytest.raises(LLMError):
         OpenAILLM("gpt-test", "k", client=FakeOpenAI(openai_reply(""))).generate("s", "u", 1)
+
+
+# ---- OpenAI 흘려 받기 (챗봇 스트리밍) ----
+
+class FakeRawStream:
+    """openai.Stream 흉내. 조각(ChatCompletionChunk 모양)을 차례로 내고, 예외를 끼울 수 있다."""
+
+    def __init__(self, *chunks):
+        self.chunks, self.closed = list(chunks), False
+
+    def __iter__(self):
+        for c in self.chunks:
+            if isinstance(c, Exception):
+                raise c
+            yield c
+
+    def close(self):
+        self.closed = True
+
+
+def piece(text=None, usage=None, choices=True):
+    return NS(choices=[NS(delta=NS(content=text))] if choices else [], usage=usage)
+
+
+def test_openai_흘려_받기는_조각과_끝의_토큰_수():
+    raw = FakeRawStream(piece(None), piece("디자인 "), piece("시안 [1]."), piece(choices=False,
+                        usage=NS(prompt_tokens=700, completion_tokens=60)))
+    client = FakeOpenAI(raw)
+    s = OpenAILLM("gpt-test", "k", client=client).stream("s", "u", 25.0, effort="low")
+    assert list(s) == ["디자인 ", "시안 [1]."]
+    assert (s.input_tokens, s.output_tokens) == (700, 60)
+    kw = client.calls[0]
+    assert kw["stream"] is True and kw["stream_options"] == {"include_usage": True} and kw["reasoning_effort"] == "low"
+    assert client.timeouts == [25.0]
+    s.close()
+    assert raw.closed
+
+
+@pytest.mark.parametrize("error, timeout", [(APITimeoutError("느림"), True), (RuntimeError("끊김"), False)])
+def test_openai_흘려_받기_예외_변환(error, timeout):
+    with pytest.raises(LLMError) as e:                                   # 요청 때
+        OpenAILLM("gpt-test", "k", client=FakeOpenAI(error=error)).stream("s", "u", 1)
+    assert isinstance(e.value, LLMTimeout) is timeout
+    s = OpenAILLM("gpt-test", "k", client=FakeOpenAI(FakeRawStream(piece("앞"), error))).stream("s", "u", 1)
+    got = []
+    with pytest.raises(LLMError) as e:                                   # 읽는 중
+        for p in s:
+            got.append(p)
+    assert got == ["앞"] and isinstance(e.value, LLMTimeout) is timeout and "끊김" not in str(e.value)
+
+
+def test_openai_흘려_받기_빈_응답은_실패():
+    s = OpenAILLM("gpt-test", "k", client=FakeOpenAI(FakeRawStream(piece(None), piece("")))).stream("s", "u", 1)
+    with pytest.raises(LLMError):
+        list(s)
+
+
+def test_stream이_없는_공급자는_답_전체를_조각_하나로():
+    from shared.llm import FakeLLM, stream_text
+    s = stream_text(FakeLLM(), "s", "[1] (회의, 위치)\n근거", 1)
+    parts = list(s)
+    assert len(parts) == 1 and parts[0].startswith(FakeLLM.MARK)

@@ -33,12 +33,14 @@ flowchart LR
 | 회의 중 요약 전달 | 구현 | 요약이 바뀔 때마다 백엔드로 PUT. 실패하면 재시도 3회 (`BACKEND_BASE_URL`을 설정했을 때) |
 | 묶음 번호 확인과 재시작 복구 | 구현 | 번호가 이어지지 않으면 `409` + `expectedBatch`, 백엔드가 그 번호부터 다시 보냄 |
 | 토큰 사용량 지표 | 구현 | OpenTelemetry `gen_ai.client.token.usage`, `GET /metrics` |
+| 프롬프트 캐시 지표 | 구현 | 입력 토큰 중 캐시에서 읽은 수 `ai.llm.input_tokens.cache_read`, 캐시에 쓴 수 `ai.llm.input_tokens.cache_write`(카운터, 속성은 토큰 사용량 지표와 같음). 적중률 = cache_read ÷ `gen_ai.client.token.usage`(input)의 합. 응답에 캐시 칸이 없으면 세지 않고, 쓰기 토큰은 공급자가 알려 줄 때만 센다. 읽은 토큰은 일반 입력보다 싸고 쓴 토큰은 더 비쌀 수 있으므로(공급자 가격표 확인) DEV에서 `/metrics`로 적중률과 쓰기량을 본 뒤 호출 구조(지시문을 앞에 고정)를 조정한다. 회의 진행 중 처리 호출만 대상(RAG·회의록 초안 제외). gpt-6-luna 는 읽기·쓰기 토큰을 모두 알려 준다(2026-11-24 실측: 처음 호출은 입력 3,470토큰 중 3,467이 쓰기, 같은 앞부분의 두 번째 호출은 3,458이 읽기) |
 | Bedrock 호출 | 미구현 | 리전·모델 ID 확인 후 추가 |
 | 안건 자동 분류 | 구현, 1차 평가 완료 | 줄마다 안건 하나 또는 해당 없음. 직전 대화와 사람이 고친 예를 함께 보여 줌. 사람이 고친 줄은 고정. 결과는 새로 분류했거나 바뀐 줄만 PUT (`docs/eval/agenda-classification-eval-v1.md`) |
 | 안건별 요약 | 구현, 평가 전 | 안건마다 그 안건의 줄만 모아 2~3문장으로 요약하고 문장마다 근거 줄을 붙임. 사람이 고친 문장은 고정하고 근거가 달라지면 "확인 필요" 표시. 안건 보드 전체 상태를 PUT (`docs/api/agenda-summary-contract.md`) |
 | 안건 상태 판정 | 구현, 평가 전 | 안건마다 아직 안 다룸·논의 중·결정·미결·결정 확인 필요 중 하나와 근거 줄을 안건 보드에 담음. 줄이 있는 안건만 모델이 결정 여부를 판정하고, 결정에는 근거 줄이 필수 (`docs/api/agenda-status-contract.md`) |
 | 안건별 의견·할 일 정리 | 구현, 평가 전 | 안건마다 주요 의견·근거와 할 일(담당자·기한)을 안건 보드에 담음. 의견과 할 일은 모델을 따로 부르고 그 안건의 원문 줄만 입력으로 씀. 참석자 명단은 안건 목록 요청의 선택 필드로 받아 담당자 이름을 코드로 맞춤. 사람이 고친 항목은 고정하고 근거가 달라지면 "확인 필요" 표시 (`docs/api/agenda-opinions-contract.md`) |
 | 주제 변경 감지·새 안건 제안 | 구현, 평가 전 | 등록된 안건과 관계없는 이야기(해당 없음)가 끊김 없이 60초 이어지면 안건 보드 `offTopic`에 새 안건 제안(제목 포함)을 담음. 무시한 뒤 180초 더 이어지면 "지금 다른 이야기" 알림. 감지는 분류 결과만 읽고, 모델은 제목을 만들 때 한 번만 부름 (`docs/api/agenda-offtopic-contract.md`) |
+| 전사 속 용어 | 구현, 합성 평가 통과, 형식 v1.0 확정, 기본 꺼짐 (백엔드·프론트가 받는 쪽을 만든 뒤 켬) | 회의 중 전사에 나온 낯선 용어와 한 줄 뜻의 목록을 안건과 상관없이 따로 보냄. 화면은 이 목록으로 전사에서 용어를 칠하고 마우스를 올리면 뜻을 보여 줌. 팀 용어집에 있는 말은 모델 없이, 없는 말은 모델로 찾아 코드가 근거를 확인함. `TRANSCRIPT_TERMS=1`일 때만 동작 (`docs/api/transcript-terms-contract.md`) |
 | 미결 안건 추출 | 구현, 모델 호출 없음 | 종료 버튼을 누르면 안건 상태를 종료 확정으로 가정해 다음 회의로 넘길 후보(미결·아직 안 다룸·결정 확인 필요)와 지금까지의 논의 요약(AI-03 요약 문장)을 안건 보드 `leftover`에 담음. 종료 직전 마지막 판정(flush)을 한 번 하고, 이어서 논의하기로 거둘 수 있음 (`docs/api/agenda-leftover-contract.md`) |
 | 오늘 회의 요약 정리본 | 구현, 모델 호출 없음 | 종료 버튼을 누르면(미결 안건과 같은 시점) 안건마다 상태·판정 근거·요약 문장·의견·할 일을 묶은 정리본을 안건 보드 `todaySummary`에 담음. 새로 요약하지 않고 보드의 값을 복사해 배치만 하며 결정 문장은 만들지 않음(회의록 초안이 판정 근거로 씀) (`docs/api/agenda-today-summary-contract.md`) |
 | 회의록 초안 | 구현, 평가 전 | 회의 끝 요약(`todaySummary`)과 양식을 받아 칸마다 근거가 붙은 줄 목록을 만들고 콜백으로 돌려줌. AI 는 칸 고르기와 결정 문장 다듬기만 함. `MINUTES_DATABASE_URL`이 있을 때만 켜짐 (`minutes/README.md`, `docs/api/minutes-draft-contract.md`) |
@@ -60,6 +62,7 @@ flowchart LR
 | `summary/agenda_today_summary.py` | 오늘 회의 요약 정리본 조합 (안건별 묶음. 모델을 부르지 않음) |
 | `summary/eval_today_summary.py` | 정리본 정합성 점검 (확정 정답으로 만든 보드로 조합이 맞는지 확인. 모델 호출 없음, 비용 0원) |
 | `summary/eval_agenda_offtopic.py` | 주제 변경 감지 평가 (오경보 확인은 비용 0, 제목 점검은 유료 옵션) |
+| `summary/eval_ragas_summary.py` | 저장한 안건 요약 결과를 ragas Faithfulness로 다시 채점 (문장별 인용 충실도, 안건별 핵심 포함). 여러 버전을 한 번에 비교. `--dry-run`은 비용 0, 채점은 유료 옵션. 의존성은 `requirements-eval.txt` |
 | `summary/input_adapter.py` | 입력 변환 (전사 줄, 안건 목록, 고친 분류) |
 | `minutes/` | 회의록 초안 (접수 주소, 대기열·작업자, 칸 배치). 설명은 `minutes/README.md` |
 | `docs/api/input-contract.md` | **백엔드 → AI 서비스 입력 형식** (필드, 규칙, 협의 상태) |
@@ -86,6 +89,7 @@ flowchart LR
 | 사람이 고친 요약 | `POST /internal/meetings/{meetingId}/agenda-summary-edits` |
 | 사람이 고친 의견·할 일 | `POST /internal/meetings/{meetingId}/agenda-item-edits` |
 | 사람이 고친 결정 내용 | `POST /internal/meetings/{meetingId}/decision-edits` |
+| 사용자가 정한 결정할 사항 상태 | `POST /internal/meetings/{meetingId}/status-edits` |
 | 새 안건 제안을 무시했다는 알림 | `POST /internal/meetings/{meetingId}/off-topic-actions` |
 | 종료 버튼·이어서 논의하기 알림 | `POST /internal/meetings/{meetingId}/end-requests` |
 | 상태 확인 | `GET /health` |
@@ -106,6 +110,7 @@ flowchart LR
 - 안건별 요약은 `PUT {백엔드 주소}/internal/meetings/{meetingId}/agenda-board`로 보낸다. 안건 목록의 모든 안건을 담은 전체 상태이고, 담을 값이 바뀌었을 때만 보내며 1초에 한 번보다 자주 보내지 않는다. 가장 큰 `version`이 최신이다 (`docs/api/agenda-summary-contract.md`).
 - 새 안건 제안은 같은 안건 보드의 `offTopic`에 담는다. 제안이 없으면 `null`이고, 사용자가 제안을 닫으면 백엔드가 `POST .../off-topic-actions`로 알린다 (`docs/api/agenda-offtopic-contract.md`).
 - 미결 안건 목록은 같은 안건 보드의 `leftover`에 담는다. 종료 버튼 요청이 없으면 `null`, 남은 안건이 없으면 `agendas`가 빈 배열이다. 사용자가 회의 종료를 누르면 백엔드가 `POST .../end-requests`(`request`)로, 이어서 논의하기를 고르면 `cancel`로 알린다. `end`는 회의가 정말 끝날 때만 보낸다 (`docs/api/agenda-leftover-contract.md`).
+- 전사 속 용어 목록은 `PUT {백엔드 주소}/internal/meetings/{meetingId}/transcript-terms`로 보낸다. 안건 보드와 따로, 안건이 없는 회의에서도 나간다. 이 회의에서 찾은 용어 전체이고, 바뀌었을 때만 보내며 1초에 한 번보다 자주 보내지 않는다. 회의가 끝나면 `final: true`로 한 번 보낸다. 가장 큰 `version`이 최신이다. `TRANSCRIPT_TERMS=1`일 때만 보낸다 (`docs/api/transcript-terms-contract.md`).
 - 오늘 회의 요약 정리본은 같은 안건 보드의 `todaySummary`에 담는다. 채워지는 시점은 `leftover`와 같고(종료 버튼 요청 뒤, 이어서 논의하기를 받으면 `null`, 회의가 끝나면 마지막 값), 만들다 실패하면 이 칸만 `null`로 나간다 (`docs/api/agenda-today-summary-contract.md`).
 - 일시적 실패(408, 429, 5xx, 연결 오류)는 1, 2, 4초 간격으로 3번 다시 보내고, 그 밖의 4xx는 버린다. 백엔드가 어떤 4xx를 돌려주는지는 연동 때 확인한다.
 
@@ -120,6 +125,15 @@ flowchart LR
 |---|---|---|
 | `LLM_PROVIDER` | `echo`, `gemini`, `anthropic`, `openai` | `echo` |
 | `LLM_MODEL` | 모델 이름 | 없음 |
+| `LLM_FALLBACK_MODEL` | 폴백 모델. 기본 모델 호출이 예외로 실패하면 이 모델로 한 번 더 부름. 검증 실패(근거 오류 등)는 폴백하지 않음. 서버에서만 적용(평가 스크립트·CLI는 폴백 안 함) | 없음 (폴백 안 함) |
+| `LLM_FALLBACK_PROVIDER` | 폴백 모델의 공급자 (`gemini`, `anthropic`, `openai`) | 기본 모델과 같음 |
+| `LLM_FALLBACK_COOLDOWN_SEC` | 기본 모델이 실패한 뒤 이 시간 동안은 기본 모델을 건너뛰고 폴백만 부름. 끝나면 한 번 다시 시험 | 60 |
+| `LLM_TIMEOUT_SEC`, `LLM_MAX_RETRIES` | OpenAI 요청 제한 시간(초)과 SDK 자동 재시도 횟수. 안 넣으면 SDK 기본값(제한 시간 10분, 재시도 2번)이라 폴백까지 오래 걸림. 폴백을 쓰면 제한 시간 60, 재시도 1 정도를 권장 | SDK 기본값 |
+| `LLM_MAX_CONCURRENT`, `LLM_QUEUE_TIMEOUT_SEC`, `LLM_QUEUE_WARN_SEC` | **회의 진행 중 모델 호출의 서버 전체 동시 수 상한**(`summary/call_limit.py`). 회의 하나가 동시에 최대 5~6개를 부르므로(`AGENDA_PARALLEL=1`) 회의가 늘면 OpenAI 분당 제한(429)에 닿을 수 있다. 상한을 넘는 호출은 줄을 서서 자리가 나면 나간다(대체로 먼저 온 순서, 회의별 공평함은 보장하지 않음). `LLM_MAX_CONCURRENT` 0 이면 상한 없음(기본, 예전 동작), 1~1000 정수. `LLM_QUEUE_TIMEOUT_SEC` 는 기다리는 최대 시간(기본 0 = 끝까지). 넘으면 이 호출만 실패로 처리하고(모델 실패가 아니라 폴백·기본 모델 쉬기는 하지 않음), 회의 단계는 기존 실패 처리를 따른다. `LLM_QUEUE_WARN_SEC`(기본 10) 이상 기다린 호출은 경고 로그. RAG 답변과 회의록 초안은 대상이 아니다(요청 단위로 적게 나가고 사용자가 기다리는 호출). 상한을 켜기 전에도 나가 있는 수는 지표로 센다: `ai.llm.calls.in_flight`, `ai.llm.calls.waiting`, `ai.llm.calls.in_flight_peak`, `ai.llm.calls.limit`. DEV 에서 `in_flight_peak` 을 재 본 뒤 상한을 정한다. 틀린 값이면 서버가 뜨지 않는다 | 0 (상한 없음) |
+| `LLM_REASONING_EFFORT`, `LLM_REASONING_EFFORT_<작업>` | OpenAI 추론 강도(`reasoning_effort`). 안 넣으면 모델 기본값(gpt-6-luna는 medium). 작업별 값(예: `LLM_REASONING_EFFORT_AGENDA_STATUS`, 작업 이름은 대문자)이 공통 값보다 우선. 폴백 모델에는 넣지 않음. 모델이 받는 값인지 먼저 시험할 것 | 모델 기본값 |
+| `BATCH_COALESCE_MAX` | 처리가 도착 속도를 못 따라가 대기열에 줄 묶음이 밀렸을 때, 한 번에 합쳐서 처리할 최대 개수(1~10). 밀린 묶음의 줄을 순서대로 모두 넣은 뒤 분류와 안건 단계를 한 번만 돌아 모델 호출이 줄고 따라잡는다. 종료·종료 버튼 같은 다른 일감을 만나면 거기서 멈춰 순서를 지킨다. 한 묶음의 처리 시간 자체는 줄지 않는다. `1` 또는 안 넣으면 지금처럼 하나씩 | `1` |
+| `MEETING_RETAIN_SEC` | 끝난 회의의 상태를 메모리에 남겨 두는 시간(초). 지나면 상태와 일꾼 스레드를 정리하고, 정리한 회의로 뭐가 와도 끝난 회의로 보고 무시한다. 받는 요청마다 한 번 훑으며 따로 타이머는 없다. `0`이면 정리하지 않는다(예전 동작). 정리 뒤에는 `GET .../status`가 404다 | 3600 |
+| `AGENDA_PARALLEL` | `1`이면 분류를 마친 직후의 안건 단계(상태 판정, 안건 요약, 의견, 할 일, 주제 변경)를 동시에 돌리고, 모두 끝난 뒤에 미결 안건과 보드를 한 번만 보냄. 단계들이 서로의 결과를 읽지 않아 결과는 같고 묶음당 처리 시간만 줄어듦. 동시에 나가는 모델 호출이 회의당 최대 5개라 API 속도 제한을 확인할 것. `0` 또는 안 넣으면 지금처럼 차례로 | `0` |
 | `WINDOW_SEC` | 요약 구간 길이(초) | 120 |
 | `REFRESH_SEC` | 구간 갱신 주기(초) | 60 |
 | `MAX_CALLS_PER_MEETING` | 회의당 모델 호출 상한 | 60 |
@@ -129,18 +143,29 @@ flowchart LR
 | `CLASSIFY_REFRESH_SEC` | 안건 분류 모델 호출 간격(음성 시간 초) | 30 |
 | `MAX_CLASSIFY_CALLS_PER_MEETING` | 회의당 안건 분류 호출 상한 | 200 |
 | `AGENDA_BOARD_PATH` | 안건 보드를 보낼 경로 (`BACKEND_BASE_URL`과 같은 주소로) | `/internal/meetings/{meeting_id}/agenda-board` |
+| `TRANSCRIPT_TERMS_PATH` | 전사 속 용어 목록을 보낼 경로 (`BACKEND_BASE_URL`과 같은 주소로) | `/internal/meetings/{meeting_id}/transcript-terms` |
 | `AGENDA_SUMMARY_REFRESH_SEC` | 안건에 새 줄이 1개뿐일 때 요약을 기다리는 시간(음성 시간 초). 2개 이상이면 바로 요약 | 60 |
 | `MAX_AGENDA_SUMMARY_CALLS_PER_MEETING` | 회의당 안건별 요약 호출 상한 (비용을 추정한 뒤 다시 정함) | 300 |
+| `AGENDA_SUMMARY_PROMPT` | 안건 요약 프롬프트 버전. `v1`은 지금 방식(받아쓰기 오류를 고쳐 쓰지 않고 명사형 어미). `v7`은 맥락으로 분명한 받아쓰기 오류를 고쳐 쓰고 정정 목록을 검사하며 해요체로 씀. `v8`은 `v7`에 더해 마침표까지 해요체로 쓰고 숫자·날짜·요일을 「」나 환산 없이 전사 표기 그대로 씀. 합성 대본 4개 평가에서 일부 기준(몰래 교정 0, 핵심 포함)이 미달이었고 실제 회의로는 아직 확인하지 않았음. 값이 `v1`~`v8`이 아니면 시작할 때 설정 오류. 실제 회의로 확인하기 전에는 `v1` | `v1` |
+| `LIVE_SUMMARY_PROMPT` | 회의 중 주기 요약 프롬프트 버전. 기본 `v1`은 지금 방식(명사형 어미, 숫자를 「」로 인용하고 괄호로 환산). `v2`는 해요체 + 마침표, 숫자·날짜·요일을 전사 표기 그대로 쓰고 끊긴 마지막 한마디는 새 항목으로 만들지 않음. 값이 `v1`·`v2`가 아니면 시작할 때 설정 오류. 실제 회의로 확인하기 전이라 기본은 `v1` | `v1` |
 | `AGENDA_STATUS_REFRESH_SEC` | 안건에 새 줄이 1개뿐일 때 상태 판정을 기다리는 시간(음성 시간 초). 2개 이상이면 바로 판정 | 60 |
+| `AGENDA_STATUS_RECHECK_DECIDED` | `1`이면 AI가 낸 결정이 잠긴 안건은 새 줄이 1개여도 기다리지 않고 바로 다시 판정한다 (결정을 뒤집는 재논의를 빨리 "확인 필요"로 알림). `0`이면 예전처럼 기다린다. 모델 호출이 늘 수 있다 (안건마다 묶음당 최대 1번) | 1 |
 | `MAX_AGENDA_STATUS_CALLS_PER_MEETING` | 회의당 안건 상태 판정 호출 상한 (비용을 추정한 뒤 다시 정함) | 300 |
 | `AGENDA_OPINION_REFRESH_SEC` | 안건에 새 줄이 4개 미만일 때 의견 정리를 기다리는 시간(음성 시간 초). 4개 이상이면 바로 정리 | 60 |
 | `AGENDA_OPINION_MIN_LINES` | 의견 정리를 시작하는 안건의 최소 줄 수 | 4 |
 | `MAX_AGENDA_OPINION_CALLS_PER_MEETING` | 회의당 의견 정리 호출 상한 (비용을 추정한 뒤 다시 정함) | 300 |
+| `AGENDA_OPINION_PROMPT` | 안건 의견 정리 프롬프트 버전. `v1`은 지금 방식(받아쓰기 오류를 고쳐 쓰지 않고 원문을 「」로 인용). `v2`는 안건 요약 `v8`처럼 맥락으로 분명한 받아쓰기 오류를 고쳐 쓰고 정정 목록을 코드가 검사하며, 숫자·날짜·요일은 「」 없이 전사 표기 그대로 씀. 합성 대본으로도 아직 평가하지 않았고 실제 회의로도 확인하지 않았음. 값이 `v1`·`v2`가 아니면 시작할 때 설정 오류. 확인하기 전에는 `v1` | `v1` |
 | `AGENDA_TODO_REFRESH_SEC` | 안건에 새 줄이 4개 미만일 때 할 일 추출을 기다리는 시간(음성 시간 초). 4개 이상이면 바로 추출 | 60 |
 | `MAX_AGENDA_TODO_CALLS_PER_MEETING` | 회의당 할 일 추출 호출 상한 (비용을 추정한 뒤 다시 정함) | 300 |
+| `AGENDA_TODO_PROMPT` | 안건 할 일 추출 프롬프트 버전. `v1`은 지금 방식. `v2`는 의견의 `v2`와 같은 받아쓰기 맥락 교정과 숫자 표기 규칙을 씀(이름과 기한은 고치지 않고 근거 줄의 글자 그대로). 평가·실회의 확인 전. 값이 `v1`·`v2`가 아니면 시작할 때 설정 오류. 확인하기 전에는 `v1` | `v1` |
 | `AGENDA_OFFTOPIC_SEC` | 해당 없음이 이만큼 이어지면 새 안건 제안(음성 시간 초) | 60 |
 | `AGENDA_OFFTOPIC_LONG_SEC` | 제안을 무시한 뒤 이만큼 더 이어지면 "지금 다른 이야기" 알림(초) | 180 |
 | `MAX_AGENDA_OFFTOPIC_CALLS_PER_MEETING` | 회의당 새 안건 제목 호출 상한 (평가 뒤 다시 정함) | 20 |
+| `TRANSCRIPT_TERMS` | `1`이면 전사 속 용어를 켬: 용어 목록을 따로 보내고 용어 후보를 찾는 모델도 부름. `0`이나 비우면 끔(목록을 보내지 않고 모델도 안 부름). `0`·`1`이 아니면 시작할 때 설정 오류. 실제 회의로 용어 후보를 평가하기 전에는 `0` | `0` |
+| `TRANSCRIPT_TERMS_GLOSSARY_PATH` | 팀 용어집 JSON 경로. 용어집에 있는 말은 모델 없이 목록에 넣고 `name`(화면에 보일 이름)·`aliases`(같은 뜻의 다른 표기)도 낸다. 경로가 있는데 파일이 없거나 형식이 틀리면 시작할 때 설정 오류. 비우면 모델 길만. `TRANSCRIPT_TERMS=1`일 때만 읽음 | 없음 |
+| `TRANSCRIPT_TERMS_REFRESH_SEC` | 새 줄이 모자라도 이만큼(음성 시간 초) 지나면 용어 후보를 찾음. 기본은 새 줄이 든 묶음마다 찾으므로 거의 쓰이지 않음 | 60 |
+| `MAX_TRANSCRIPT_TERMS_CALLS_PER_MEETING` | 회의당 용어 후보 찾기 호출 상한 (넘으면 모델 길만 멈추고 용어집 길은 계속) | 400 |
+| `LLM_REASONING_EFFORT_TRANSCRIPT_TERMS` | 용어 후보 찾기 모델의 추론 강도. 켤 때 `low`로 넣음(평가한 설정, `docs/eval/transcript-terms-eval-v1.md`). 비우면 모델 기본값 | 모델 기본값 |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | 토큰 지표를 OTLP(HTTP)로도 보낼 주소 | 없음 |
 | `LOG_LEVEL` | 로그 수준 | `INFO` |
 | `GEMINI_API_KEY` | `LLM_PROVIDER=gemini`일 때 필요. 없으면 `503` | 없음 |
@@ -148,6 +173,7 @@ flowchart LR
 ### 로그와 개인정보
 
 - 로그와 상태 조회에는 전사 내용을 남기지 않는다. 회의 번호, 묶음 번호, 개수, 예외 이름만 남긴다.
+- 회의 중재 AI(`summary/`, `server/`)가 외부 모델로 보내는 글은 `summary/meeting_summary.py` 의 `call_llm` 한 곳에서 `shared/masking.py` 의 `masked_call` 로 개인정보를 가린 뒤 나가고, 답에서 되돌린다. 분류·상태·요약·의견·할 일·주제 변경·회의 중 주기 요약·끝난 회의 요약과 폴백 모델 호출이 모두 이 길을 지난다. 가리다 오류가 나면 모델을 부르지 않는다. `system` 글은 고정 문구라 가리지 않는다. 사람 이름과 단서 없는 짧은 숫자는 가리지 못한다 (자세한 범위는 `shared/README.md`).
 
 ## 실행과 시험
 
@@ -174,6 +200,18 @@ python3 -m server.selftest
 cp .env.example .env
 uvicorn server.main:app --port 8000
 curl localhost:8000/health
+```
+
+```bash
+# 종료 처리 시간 재기: 전사를 서버 입구에 20초 묶음으로 흘려 보내고, 종료 신호 뒤 최종 보드(회의록 재료)가 나오기까지의 시간을 잰다 (저장소 루트에서)
+# 모델 없이 배선만 점검 (비용 0)
+python3 -m server.try_timing --transcript data/eval_v2/a_1014_mentor.jsonl --agendas data/eval_v2/a_agendas.json --speed 0
+# 실제 모델, 실시간 속도, DEV 와 같은 설정 (유료, 회의 길이만큼 걸린다)
+python3 -m server.try_timing --transcript data/eval_v2/a_1014_mentor.jsonl --agendas data/eval_v2/a_agendas.json --provider openai --model gpt-6-luna --dev --paid-ok
+# 앞 5분만, 최종 보드로 회의록 초안까지 이어서 (유료). 먼저 --estimate-only 를 붙이면 호출 수와 비용 어림만 보여 주고 끝난다
+python3 -m server.try_timing --transcript data/eval_v2/a_1014_mentor.jsonl --agendas data/eval_v2/a_agendas.json --provider openai --model gpt-6-luna --dev --paid-ok --max-minutes 5 --draft
+# 호출 없이 대기열만 계산 (비용 0)
+python3 -m server.sim_queue
 ```
 
 ```bash

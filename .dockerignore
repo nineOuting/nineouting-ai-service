@@ -1,7 +1,7 @@
 .git
 .venv
 .vscode
-# 비밀키: 하위 폴더(rag/.env 등)까지 막는다
+# 비밀키: 루트 .env 와 하위 폴더(옛 위치 rag/.env 등)까지 막는다
 **/.env
 **/*.env
 **/.env.*
@@ -20,3 +20,5 @@ rag/docker-compose.yml
 rag/db/
 # 회의록 초안 시험 (이미지에는 필요 없음)
 minutes/tests/
+# RAG·회의록 초안 공용 코드 시험 (이미지에는 필요 없음)
+shared/tests/

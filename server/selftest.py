@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .service import Registry, ConfigError, AdapterError, BatchOutOfOrder, NotReady, cfg_from_env, HERE
@@ -51,7 +52,7 @@ def test_config():
     assert cfg_from_env({}).provider == "echo"
     c = cfg_from_env({"LLM_PROVIDER": "gemini", "LLM_MODEL": "m", "WINDOW_SEC": "90"})
     assert (c.provider, c.model, c.window_sec) == ("gemini", "m", 90)
-    for bad in ({"LLM_PROVIDER": "nope"}, {"WINDOW_SEC": "abc"}):
+    for bad in ({"LLM_PROVIDER": "nope"}, {"WINDOW_SEC": "abc"}, {"LLM_FALLBACK_PROVIDER": "nope"}, {"LLM_FALLBACK_PROVIDER": "echo"}):
         try:
             cfg_from_env(bad)
             raise SystemExit(f"잘못된 설정을 못 잡음: {bad}")
@@ -95,6 +96,305 @@ def test_flow(cap):
     assert reg.receive_batch(mid, late) == {"accepted": False, "result": "ignored", "reason": "ended", "batch": 9}
     blob = json.dumps(s, ensure_ascii=False) + "\n".join(cap.rows)
     assert not any(t in blob for t in TEXTS), "상태나 로그에 전사 내용이 새어 나감"
+
+
+def test_call_limit():
+    """모델 호출 전체 동시 수 상한: 설정 읽기, 상한을 넘지 않음, 기다리다 풀림, 시간 초과, 실패해도 자리 반납, 폴백으로 넘기지 않음, 지표"""
+    import meeting_summary as ms
+    from call_limit import CallLimiter, CallQueueTimeout
+    from .service import ConfigError, call_limit_from_env
+
+    # 설정: 기본은 상한 없음 (예전 동작)
+    assert call_limit_from_env({}) == (0, 0.0, 10.0)
+    assert call_limit_from_env({"LLM_MAX_CONCURRENT": " 8 ", "LLM_QUEUE_TIMEOUT_SEC": "30", "LLM_QUEUE_WARN_SEC": "2.5"}) == (8, 30.0, 2.5)
+    for key, bad in (("LLM_MAX_CONCURRENT", "-1"), ("LLM_MAX_CONCURRENT", "abc"), ("LLM_MAX_CONCURRENT", "1.5"), ("LLM_MAX_CONCURRENT", "5000"),
+                     ("LLM_QUEUE_TIMEOUT_SEC", "-3"), ("LLM_QUEUE_TIMEOUT_SEC", "x"), ("LLM_QUEUE_WARN_SEC", "-1")):
+        try:
+            call_limit_from_env({key: bad})
+        except ConfigError as e:
+            assert key in str(e), (key, bad)
+        else:
+            raise AssertionError(f"잘못된 값 {key}={bad} 은 설정 오류여야 함")
+
+    def run_many(lim, n, hold_s=0.05):
+        """n 개 호출을 동시에 시작해 동시에 나가 있던 최대 수를 돌려준다"""
+        lock, state = threading.Lock(), {"now": 0, "max": 0}
+
+        def one():
+            with lim.slot("t"):
+                with lock:
+                    state["now"] += 1
+                    state["max"] = max(state["max"], state["now"])
+                time.sleep(hold_s)
+                with lock:
+                    state["now"] -= 1
+        ts = [threading.Thread(target=one, daemon=True) for _ in range(n)]
+        [t.start() for t in ts]
+        [t.join(2) for t in ts]
+        return state["max"]
+
+    off = CallLimiter()
+    assert run_many(off, 8) == 8 and off.snapshot()["peak"] == 8 and off.snapshot()["inFlight"] == 0       # 상한 없음: 막지 않고 세기만 한다
+    on = CallLimiter()
+    on.configure(limit=3)
+    assert run_many(on, 12) == 3, "상한을 넘어서 동시에 나감"
+    snap = on.snapshot()
+    assert snap == {"limit": 3, "inFlight": 0, "waiting": 0, "peak": 3}, snap                      # 다 끝나면 자리와 대기가 모두 돌아옴
+
+    # 기다리는 호출은 자리가 나면 풀린다 (대기 수가 세어진다)
+    one = CallLimiter()
+    one.configure(limit=1)
+    gate, started = threading.Event(), threading.Event()
+
+    def holder():
+        with one.slot("a"):
+            started.set()
+            gate.wait(5)
+    t1 = threading.Thread(target=holder, daemon=True)
+    t1.start()
+    assert started.wait(5)
+    waiter_ok = []
+
+    def waiter():
+        with one.slot("b"):
+            waiter_ok.append(True)
+    t2 = threading.Thread(target=waiter, daemon=True)
+    t2.start()
+    deadline = time.monotonic() + 5
+    while one.snapshot()["waiting"] != 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert one.snapshot() == {"limit": 1, "inFlight": 1, "waiting": 1, "peak": 1} and not waiter_ok
+    gate.set()
+    t1.join(5)
+    t2.join(5)
+    assert waiter_ok == [True] and one.snapshot()["inFlight"] == 0 and one.snapshot()["waiting"] == 0
+
+    # 기다리는 시간 제한: 넘으면 CallQueueTimeout, 대기 수와 자리는 새지 않는다
+    tq = CallLimiter()
+    tq.configure(limit=1, queue_timeout_s=0.1)
+    with tq.slot("a"):
+        try:
+            with tq.slot("b"):
+                raise AssertionError("자리가 없는데 들어옴")
+        except CallQueueTimeout:
+            pass
+        assert tq.snapshot()["waiting"] == 0 and tq.snapshot()["inFlight"] == 1
+    with tq.slot("c"):                                                                         # 자리가 돌아와 있다
+        pass
+
+    # 호출이 예외로 끝나도 자리를 돌려준다
+    try:
+        with tq.slot("x"):
+            raise ValueError("호출 실패")
+    except ValueError:
+        pass
+    assert tq.snapshot()["inFlight"] == 0
+    with tq.slot("y"):
+        pass
+
+    # 서버 호출 길(_invoke_llm): 상한을 지키고, 걸린 시간 지표에 기다린 시간을 넣지 않는다
+    ops, real_hook, real_cfg = [], ms.OPERATION_HOOK, ms.CALL_LIMITER.snapshot()
+    ms.OPERATION_HOOK = lambda *a: ops.append(a)
+    try:
+        ms.CALL_LIMITER.configure(limit=1)
+        gate2, in_call = threading.Event(), threading.Event()
+        results = []
+
+        def slow():
+            in_call.set()
+            gate2.wait(5)
+            return "slow"
+        a = threading.Thread(target=lambda: results.append(ms._invoke_llm("openai", "m", "t1", slow)), daemon=True)
+        a.start()
+        assert in_call.wait(5)
+        b = threading.Thread(target=lambda: results.append(ms._invoke_llm("openai", "m", "t2", lambda: "fast")), daemon=True)
+        b.start()
+        time.sleep(0.2)
+        assert results == [] and ms.CALL_LIMITER.snapshot()["waiting"] == 1, "상한이 1인데 두 번째 호출이 나감"
+        gate2.set()
+        a.join(5)
+        b.join(5)
+        assert sorted(results) == ["fast", "slow"] and ms.CALL_LIMITER.snapshot()["inFlight"] == 0
+        fast = next(o for o in ops if o[2] == "t2")
+        assert fast[3] < 0.15, f"기다린 시간이 호출 시간에 섞임: {fast[3]}"
+
+        # 자리가 안 난 것은 모델 실패가 아니다: 폴백으로 넘기지 않고 기본 모델을 쉬게 하지도 않는다
+        ms.CALL_LIMITER.configure(limit=1, queue_timeout_s=0.1)
+        saved = {k: os.environ.get(k) for k in ("LLM_PROVIDER", "LLM_MODEL", "LLM_FALLBACK_MODEL")}
+        real_enabled, real_once = ms.FALLBACK_ENABLED, ms._call_once
+        calls = []
+
+        def fake_once(provider, model, system, user, mock_file=None, task=None):
+            calls.append(model)
+            return ms._invoke_llm(provider, model, task, lambda: "ok")
+        try:
+            os.environ.update({"LLM_PROVIDER": "openai", "LLM_MODEL": "primary", "LLM_FALLBACK_MODEL": "fallback"})
+            ms.FALLBACK_ENABLED = True
+            ms._call_once = fake_once
+            ms._primary_down_until.clear()
+            with ms.CALL_LIMITER.slot("holder"):
+                try:
+                    ms.call_llm("openai", "primary", "s", "u", task="t")
+                except CallQueueTimeout:
+                    pass
+                else:
+                    raise AssertionError("자리가 없는데 호출이 나감")
+            assert calls == ["primary"], f"폴백으로 넘어감: {calls}"
+            assert not ms._primary_down_until, "자리가 안 난 것을 기본 모델 실패로 셈"
+        finally:
+            ms._call_once, ms.FALLBACK_ENABLED = real_once, real_enabled
+            ms._primary_down_until.clear()
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        assert any(o[4] == "CallQueueTimeout" for o in ops)                                    # 지표에는 실패로 남는다
+    finally:
+        ms.OPERATION_HOOK = real_hook
+        ms.CALL_LIMITER.configure(limit=real_cfg["limit"])
+
+    # Registry 는 시작할 때 설정을 읽어 적용하고, 틀린 값이면 뜨지 않는다
+    try:
+        Registry(cfg_from_env({}), env={"LLM_MAX_CONCURRENT": "-2"})
+    except ConfigError:
+        pass
+    else:
+        raise AssertionError("잘못된 LLM_MAX_CONCURRENT 로 Registry 가 만들어짐")
+    Registry(cfg_from_env({}), env={"LLM_MAX_CONCURRENT": "7", "LLM_QUEUE_TIMEOUT_SEC": "20"})
+    assert ms.CALL_LIMITER.snapshot()["limit"] == 7 and ms.CALL_LIMITER.queue_timeout_s == 20.0
+    Registry(cfg_from_env({}), env={})
+    assert ms.CALL_LIMITER.snapshot()["limit"] == 0                                           # 설정이 없으면 상한 없음
+
+    # 지표: 나가 있는 수, 기다리는 수, 최대, 상한이 내보내진다
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from .metrics import Metrics
+    lim = CallLimiter()
+    lim.configure(limit=5)
+    reader = InMemoryMetricReader()
+    m = Metrics([reader])
+    m.watch_call_limiter(lim)
+    with lim.slot("a"), lim.slot("b"):
+        vals = {}
+        for rm in reader.get_metrics_data().resource_metrics:
+            for sm in rm.scope_metrics:
+                for met in sm.metrics:
+                    if met.name.startswith("ai.llm.calls."):
+                        vals[met.name] = met.data.data_points[0].value
+    assert vals == {"ai.llm.calls.in_flight": 2, "ai.llm.calls.waiting": 0, "ai.llm.calls.in_flight_peak": 2, "ai.llm.calls.limit": 5}, vals
+    m.shutdown()
+
+
+def test_meeting_cleanup():
+    """끝난 회의는 retain_sec 이 지나면 정리한다: 일꾼 스레드가 쉬고, 상태가 사라지고, 같은 회의로 뭐가 와도 되살아나지 않는다"""
+    from .service import ConfigError, retain_from_env
+    assert retain_from_env({}) == 3600 and retain_from_env({"MEETING_RETAIN_SEC": ""}) == 3600
+    assert retain_from_env({"MEETING_RETAIN_SEC": " 120 "}) == 120 and retain_from_env({"MEETING_RETAIN_SEC": "0"}) == 0
+    for bad in ("-1", "abc", "1.5"):
+        try:
+            retain_from_env({"MEETING_RETAIN_SEC": bad})
+        except ConfigError as e:
+            assert "MEETING_RETAIN_SEC" in str(e)
+        else:
+            raise AssertionError(f"잘못된 값 {bad} 은 설정 오류여야 함")
+
+    def ev(mid, name):
+        return dict(load(f"meeting-event-{name}.json"), meetingId=mid)
+
+    def wait_worker_rest(m):
+        for _ in range(100):
+            if m.worker is None:
+                return True
+            time.sleep(0.03)
+        return False
+
+    now = [1000.0]
+    pub = Publisher("http://backend", sender=lambda url, p: (True, False, 200))
+    reg = Registry(cfg_from_env({}), publisher=pub, retain_sec=100, clock=lambda: now[0])
+    mid, other = "m_end", "m_live"
+    assert reg.receive_event(mid, ev(mid, "start"))["result"] == "accepted"
+    assert reg.receive_event(other, ev(other, "start"))["result"] == "accepted"
+    feed_empty(reg, mid, 2)
+    assert reg.receive_event(mid, ev(mid, "end"))["result"] == "accepted"
+    assert reg.wait_idle(mid) and pub.wait_idle()
+    m = reg.meetings[mid]
+    assert wait_worker_rest(m), "종료 처리를 마친 회의의 일꾼 스레드가 쉬지 않음"
+    assert m.ended_at == 1000.0 and reg.status(mid)["status"] == "ended"
+    now[0] = 1099.0
+    reg.receive_batch(other, empty_batch(other, 1))                   # 다른 회의가 와도 정리 시간을 훑는다
+    assert mid in reg.meetings, "retain_sec 전에는 남아 있다"
+    now[0] = 1101.0
+    assert reg.receive_batch(other, empty_batch(other, 2))["result"] == "accepted"
+    assert mid not in reg.meetings and reg.status(mid) is None, "retain_sec 이 지나면 정리"
+    assert other in reg.meetings, "진행 중인 회의는 정리하지 않는다"
+    # 정리한 회의로 뭐가 와도 되살아나지 않는다
+    late = reg.receive_batch(mid, empty_batch(mid, 3))
+    assert late["accepted"] is False and late["result"] == "ignored" and late["reason"] == "ended", late
+    assert reg.receive_event(mid, ev(mid, "start"))["result"] == "ignored"
+    assert reg.receive_event(mid, ev(mid, "end"))["result"] == "ignored"
+    assert reg.receive_agendas(mid, dict(load("agendas-put.json"), meetingId=mid))["result"] == "ignored"
+    assert reg.receive_end_request(mid, dict(load("end-request-post.json"), meetingId=mid))["result"] == "ignored"
+    assert mid not in reg.meetings, "정리한 회의가 되살아남"
+    # retain_sec=0 이면 정리하지 않는다 (예전 동작)
+    now2 = [0.0]
+    reg0 = Registry(cfg_from_env({}), publisher=pub, retain_sec=0, clock=lambda: now2[0])
+    reg0.receive_event(mid, ev(mid, "start"))
+    feed_empty(reg0, mid, 1)
+    reg0.receive_event(mid, ev(mid, "end"))
+    assert reg0.wait_idle(mid)
+    now2[0] = 10 ** 9
+    reg0.receive_event(other, ev(other, "start"))
+    assert mid in reg0.meetings and reg0.status(mid)["status"] == "ended"
+    # 정리한 회의 번호는 상한(EVICTED_MAX)까지만 기억한다
+    import server.service as svc
+    keep = svc.EVICTED_MAX
+    svc.EVICTED_MAX = 3
+    try:
+        r3 = Registry(cfg_from_env({}), publisher=pub, retain_sec=1, clock=lambda: now2[0])
+        for i in range(6):
+            mm = f"e{i}"
+            r3.receive_event(mm, ev(mm, "start"))
+            r3.receive_event(mm, ev(mm, "end"))
+            assert r3.wait_idle(mm)
+            for _ in range(100):
+                if r3.meetings[mm].ended_at is not None:
+                    break
+                time.sleep(0.03)
+            now2[0] += 5
+            r3.receive_event("x", ev("x", "start"))
+        assert len(r3.evicted) <= 3, r3.evicted
+    finally:
+        svc.EVICTED_MAX = keep
+
+
+def test_duplicate_seq(cap):
+    """같은 줄 번호로 다른 내용의 줄이 다시 오면 이미 받은 줄을 지키고, 세어 두었다가 상태로 알린다 (내용은 로그에 남기지 않는다)"""
+    pub = Publisher("http://backend", sender=lambda url, p: (True, False, 200))
+    reg = Registry(cfg_from_env({}), publisher=pub)
+    mid = "m_dup"
+    reg.receive_event(mid, dict(load("meeting-event-start.json"), meetingId=mid))
+
+    def ln(seq, start, text):
+        return {"seq": seq, "startMs": start, "endMs": start + 3000, "text": text, "lowConfidence": False}
+
+    def batch(n, lines):
+        return {"meetingId": mid, "batch": n, "lines": lines, "edits": []}
+    assert reg.receive_batch(mid, batch(1, [ln(1, 0, "처음 한 말"), ln(2, 4000, "두 번째 말")]))["result"] == "accepted"
+    assert reg.wait_idle(mid)
+    assert reg.status(mid)["duplicateSeq"] == 0
+    # 재전송(같은 내용)은 세지 않는다
+    assert reg.receive_batch(mid, batch(2, [ln(2, 4000, "두 번째 말")]))["result"] == "accepted"
+    assert reg.wait_idle(mid) and reg.status(mid)["duplicateSeq"] == 0
+    # 줄 번호를 1부터 다시 센 새 말: 이미 받은 줄을 지키고 센다
+    assert reg.receive_batch(mid, batch(3, [ln(1, 90000, "새로 시작한 말"), ln(3, 94000, "번호가 새로운 줄")]))["result"] == "accepted"
+    assert reg.wait_idle(mid)
+    s = reg.status(mid)
+    assert s["duplicateSeq"] == 1 and s["errors"] == 0, s
+    store = reg.meetings[mid].classifier.store
+    assert store.lines[1]["text"] == "처음 한 말" and store.lines[3]["text"] == "번호가 새로운 줄", "이미 받은 줄은 그대로, 새 번호의 줄은 들어감"
+    blob = json.dumps(s, ensure_ascii=False) + "\n".join(cap.rows)
+    assert "새로 시작한 말" not in blob and "처음 한 말" not in blob, "전사 내용이 상태나 로그에 남음"
+    assert any("줄 번호로 다른 내용" in r for r in cap.rows), "경고 로그가 없음"
 
 
 def test_live_publish(cap):
@@ -429,6 +729,69 @@ def test_classify_config():
         pass
 
 
+def test_cache_usage():
+    """프롬프트 캐시 사용량: 공급자별 응답에서 읽기·쓰기 토큰을 꺼내고, 지표 훅으로 내보내며, 알 수 없으면 센 척하지 않는다"""
+    from types import SimpleNamespace as NS
+    import meeting_summary as ms
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from .metrics import Metrics
+
+    openai_r = lambda **d: NS(usage=NS(prompt_tokens=1500, completion_tokens=200, prompt_tokens_details=NS(**d) if d is not None else None))
+    # 공급자별로 꺼내는 값
+    assert ms.cache_usage_of("openai", openai_r(cached_tokens=1024, cache_write_tokens=0)) == (1024, 0)
+    assert ms.cache_usage_of("openai", openai_r(cached_tokens=0)) == (0, None)                 # 쓰기 칸이 없으면 모름(None)
+    assert ms.cache_usage_of("openai", openai_r(cached_tokens=None, cache_write_tokens=300)) == (0, 300)
+    assert ms.cache_usage_of("openai", NS(usage=NS(prompt_tokens=10, completion_tokens=1))) is None     # 캐시 칸이 없는 응답
+    assert ms.cache_usage_of("openai", NS(usage=NS(prompt_tokens=10, prompt_tokens_details=None))) is None
+    assert ms.cache_usage_of("gemini", NS(usage_metadata=NS(cached_content_token_count=700))) == (700, None)
+    assert ms.cache_usage_of("gemini", NS(usage_metadata=NS())) == (0, None)
+    assert ms.cache_usage_of("anthropic", NS(usage=NS(cache_read_input_tokens=50, cache_creation_input_tokens=400))) == (50, 400)
+    assert ms.cache_usage_of("openai", NS()) is None and ms.cache_usage_of("nope", NS(usage=NS())) is None   # 모양이 다르면 모름
+
+    # report_usage: 두 훅은 서로 영향을 주지 않는다. 지표 오류가 호출을 막지 않는다
+    real_usage, real_cache = ms.USAGE_HOOK, ms.CACHE_HOOK
+    usage_calls, cache_calls = [], []
+    try:
+        ms.USAGE_HOOK, ms.CACHE_HOOK = None, lambda *a: cache_calls.append(a)
+        ms.report_usage("openai", "m", "t", openai_r(cached_tokens=900))
+        assert cache_calls == [("openai", "m", "t", 900, None)], cache_calls                      # 사용량 훅이 없어도 캐시는 센다
+        ms.USAGE_HOOK, ms.CACHE_HOOK = lambda *a: usage_calls.append(a), None
+        ms.report_usage("openai", "m", "t", openai_r(cached_tokens=900))
+        assert usage_calls == [("openai", "m", "t", 1500, 200)] and len(cache_calls) == 1          # 캐시 훅이 없어도 사용량은 센다
+        ms.USAGE_HOOK, ms.CACHE_HOOK = lambda *a: 1 / 0, lambda *a: 1 / 0
+        ms.report_usage("openai", "m", "t", openai_r(cached_tokens=900))                         # 훅이 예외를 내도 조용히 넘어간다
+        cache_calls.clear()
+        ms.USAGE_HOOK, ms.CACHE_HOOK = None, lambda *a: cache_calls.append(a)
+        ms.report_usage("openai", "m", "t", NS(usage=NS(prompt_tokens=10, completion_tokens=1)))
+        assert cache_calls == [], "캐시 칸이 없는 응답을 0으로 셈"
+        ms.report_usage("openai", "m", "t", openai_r(cached_tokens=0))
+        assert cache_calls == [("openai", "m", "t", 0, None)], "0 도 센다 (적중률 계산에 필요)"
+    finally:
+        ms.USAGE_HOOK, ms.CACHE_HOOK = real_usage, real_cache
+
+    # 지표: 카운터에 더해지고, 모르는 값은 더하지 않는다. 속성은 토큰 사용량 지표와 같다
+    reader = InMemoryMetricReader()
+    m = Metrics([reader])
+    m.record_cache_usage("openai", "gpt-x", "agenda_summary", 1024, None)
+    m.record_cache_usage("openai", "gpt-x", "agenda_summary", 0, 300)
+    m.record_cache_usage("openai", "gpt-x", "agenda_status", 512, 0)
+    m.record_cache_usage("openai", "gpt-x", "agenda_todos", 10, None)
+    pts = {}
+    for rm in reader.get_metrics_data().resource_metrics:
+        for sm in rm.scope_metrics:
+            for met in sm.metrics:
+                assert met.unit == "{token}", met.name
+                for dp in met.data.data_points:
+                    a = dict(dp.attributes)
+                    pts[(met.name, a["ai.task"])] = (dp.value, a["gen_ai.provider.name"], a["gen_ai.request.model"], a["gen_ai.operation.name"])
+    assert pts[("ai.llm.input_tokens.cache_read", "agenda_summary")] == (1024, "openai", "gpt-x", "chat"), pts
+    assert pts[("ai.llm.input_tokens.cache_write", "agenda_summary")][0] == 300, pts               # 쓰기를 모르는 호출(None)은 더하지 않음
+    assert pts[("ai.llm.input_tokens.cache_read", "agenda_status")][0] == 512, pts
+    assert pts[("ai.llm.input_tokens.cache_write", "agenda_status")][0] == 0, pts
+    assert pts[("ai.llm.input_tokens.cache_read", "agenda_todos")][0] == 10 and ("ai.llm.input_tokens.cache_write", "agenda_todos") not in pts, pts   # 쓰기를 모르는 호출은 점도 만들지 않음
+    m.shutdown()
+
+
 def test_metrics():
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader
     from .metrics import Metrics
@@ -644,13 +1007,60 @@ def test_agenda_summary_flow(cap):
     assert off.status("y")["publisher"]["enabled"] is False and off.status("y")["agendaSummary"]["errors"] == 0
 
 
+def test_status_recheck_config():
+    from .service import ConfigError, status_cfg_from_env
+    assert status_cfg_from_env({}).recheck_decided is True and status_cfg_from_env({"AGENDA_STATUS_RECHECK_DECIDED": ""}).recheck_decided is True
+    assert status_cfg_from_env({"AGENDA_STATUS_RECHECK_DECIDED": "1"}).recheck_decided is True
+    assert status_cfg_from_env({"AGENDA_STATUS_RECHECK_DECIDED": " 0 "}).recheck_decided is False
+    for bad in ("2", "true", "off"):
+        try:
+            status_cfg_from_env({"AGENDA_STATUS_RECHECK_DECIDED": bad})
+        except ConfigError as e:
+            assert "AGENDA_STATUS_RECHECK_DECIDED" in str(e)
+        else:
+            raise AssertionError(f"잘못된 값 {bad} 은 설정 오류여야 함")
+
+
 def test_summary_config():
-    from .service import summarize_cfg_from_env
+    from .service import summarize_cfg_from_env, opinion_cfg_from_env, todo_cfg_from_env
     d = summarize_cfg_from_env({})
     assert (d.provider, d.refresh_sec, d.max_calls, d.min_new_lines, d.max_sentences) == ("echo", 60, 300, 2, 3)
     c = summarize_cfg_from_env({"LLM_PROVIDER": "gemini", "LLM_MODEL": "m", "AGENDA_SUMMARY_REFRESH_SEC": "45",
                                 "MAX_AGENDA_SUMMARY_CALLS_PER_MEETING": "99"})
     assert (c.provider, c.model, c.refresh_sec, c.max_calls) == ("gemini", "m", 45, 99)
+    # 프롬프트 버전: 기본 v1(안 넣거나 비워도), v1~v8 허용, 앞뒤 공백 무시, 그 밖의 값은 시작할 때 설정 오류
+    assert d.prompt_version == "v1" and summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": ""}).prompt_version == "v1"
+    assert summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": "  "}).prompt_version == "v1"
+    for v in ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"):
+        assert summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": v}).prompt_version == v
+    assert summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": " v7 "}).prompt_version == "v7"
+    # 의견·할 일 프롬프트 버전: 기본 v1(안 넣거나 비워도), v1·v2 허용, 앞뒤 공백 무시, 그 밖의 값은 시작할 때 설정 오류
+    for fn, key in ((opinion_cfg_from_env, "AGENDA_OPINION_PROMPT"), (todo_cfg_from_env, "AGENDA_TODO_PROMPT")):
+        assert fn({}).prompt_version == "v1" and fn({key: ""}).prompt_version == "v1" and fn({key: "  "}).prompt_version == "v1"
+        assert fn({key: "v1"}).prompt_version == "v1" and fn({key: "v2"}).prompt_version == "v2" and fn({key: " v2 "}).prompt_version == "v2"
+        for bad in ("v0", "v3", "2", "V2", "latest"):
+            try:
+                fn({key: bad})
+                raise SystemExit(f"잘못된 {key} 를 못 잡음: {bad}")
+            except ConfigError:
+                pass
+    assert opinion_cfg_from_env({"AGENDA_TODO_PROMPT": "v2"}).prompt_version == "v1", "의견 설정은 할 일 변수를 읽지 않는다"
+    assert todo_cfg_from_env({"AGENDA_OPINION_PROMPT": "v2"}).prompt_version == "v1", "할 일 설정은 의견 변수를 읽지 않는다"
+    for bad in ("v0", "v9", "7", "V8", "latest"):
+        try:
+            summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": bad})
+            raise SystemExit(f"잘못된 프롬프트 버전을 못 잡음: {bad}")
+        except ConfigError:
+            pass
+    # 회의 중 주기 요약 프롬프트 버전: 기본 v1, v2 허용, 공백 무시, 그 밖의 값은 설정 오류
+    assert cfg_from_env({}).prompt_version == "v1" and cfg_from_env({"LIVE_SUMMARY_PROMPT": " "}).prompt_version == "v1"
+    assert cfg_from_env({"LIVE_SUMMARY_PROMPT": " v2 "}).prompt_version == "v2" and cfg_from_env({"LIVE_SUMMARY_PROMPT": "v1"}).prompt_version == "v1"
+    for bad in ("v0", "v3", "2", "V2", "latest"):
+        try:
+            cfg_from_env({"LIVE_SUMMARY_PROMPT": bad})
+            raise SystemExit(f"잘못된 주기 요약 프롬프트 버전을 못 잡음: {bad}")
+        except ConfigError:
+            pass
     for key in ("AGENDA_SUMMARY_REFRESH_SEC", "MAX_AGENDA_SUMMARY_CALLS_PER_MEETING"):
         try:
             summarize_cfg_from_env({key: "x"})
@@ -1336,7 +1746,7 @@ def test_agenda_leftover_flow(cap):
     b = boards()[-1]
     assert by_agenda(b, 102)["status"] == "DISCUSSING", "미리보기는 보드의 상태를 확정하지 않는다"
     assert b["leftover"]["requestRev"] == 4 and [(x["agendaId"], x["status"]) for x in b["leftover"]["agendas"]] == [(102, "UNDECIDED"), (103, "NOT_STARTED")], b["leftover"]
-    assert b["leftover"]["agendas"][0]["statusReason"]["text"].startswith("결정할 사항 1개 중 0개가 결정됨"), "상태 문구는 코드가 만든 사항 개수 문장"
+    assert b["leftover"]["agendas"][0]["statusReason"]["text"].startswith("결정할 사항 1개 중 0개가 결정됐어요"), "상태 문구는 코드가 만든 사항 개수 문장"
 
     # 회의가 끝나면 마지막 값. 이때 상태가 확정되어 보드의 상태와 목록의 상태가 같다
     reg.receive_event(path, {"meetingId": mid, "event": "end", "atMs": 40000})
@@ -1345,7 +1755,7 @@ def test_agenda_leftover_flow(cap):
     assert b["leftover"]["final"] is True and b["leftover"]["requestRev"] == 4, b["leftover"]
     assert [(x["agendaId"], x["status"]) for x in b["leftover"]["agendas"]] == [(102, "UNDECIDED"), (103, "NOT_STARTED")]
     assert by_agenda(b, 102)["status"] == "UNDECIDED"
-    assert b["leftover"]["agendas"][0]["statusReason"]["text"].startswith("결정할 사항 1개 중 0개가 결정됨"), "상태 문구는 코드가 만든 사항 개수 문장"
+    assert b["leftover"]["agendas"][0]["statusReason"]["text"].startswith("결정할 사항 1개 중 0개가 결정됐어요"), "상태 문구는 코드가 만든 사항 개수 문장"
     assert reg.receive_end_request(path, {"meetingId": mid, "action": "request", "rev": 9}) == {"accepted": False, "result": "ignored", "reason": "ended"}
     st = reg.status(path)
     assert st["errors"] == 0 and st["agendaLeftover"] == {"requestRev": 4, "active": True, "final": True, "requests": 2}, st
@@ -1656,7 +2066,7 @@ def test_decision_points_flow(cap):
     a = by_agenda(b, 101)
     assert a["status"] == "DECIDED" and [p["status"] for p in a["decisionPoints"]] == ["DECIDED"] * 3, a      # 모의 판정기는 모든 사항에 같은 판정
     assert all(p["evidenceSeqs"] == [3] and not p["edited"] and not p["needsCheck"] for p in a["decisionPoints"])
-    assert a["statusReason"] == {"text": "결정할 사항 3개가 모두 결정됨", "evidenceSeqs": [3]}, a["statusReason"]
+    assert a["statusReason"] == {"text": "결정할 사항 3개가 모두 결정됐어요", "evidenceSeqs": [3]}, a["statusReason"]
     assert by_agenda(b, 102)["status"] == "NOT_STARTED" and by_agenda(b, 102)["statusReason"] is None
     json.dumps(b)
 
@@ -1666,19 +2076,38 @@ def test_decision_points_flow(cap):
     assert reg.wait_idle(path) and pub.wait_idle()
     pts = by_agenda(boards()[-1], 101)["decisionPoints"]
     assert pts[1] == {"decisionPointId": 8, "status": "DECIDED", "decisionText": "배포 담당은 인프라 팀으로 확정",
-                      "evidenceSeqs": [3], "edited": True, "needsCheck": False}, pts[1]
+                      "evidenceSeqs": [3], "edited": True, "needsCheck": False, "statusEdited": False}, pts[1]
     assert not pts[0]["edited"] and not pts[2]["edited"]
     n0 = len(boards())
     r = reg.receive_decision_edits(path, {"meetingId": mid, "edits": [edit]})
     assert r == {"accepted": True, "result": "stale", "applied": 0, "ignored": [{"decisionPointId": 8, "reason": "stale"}]}, r
     assert reg.wait_idle(path) and pub.wait_idle() and len(boards()) == n0, "같은 고침을 다시 받아도 보드를 다시 보내지 않는다"
 
-    # 새 줄이 와서 다시 판정해도 고친 글과 근거는 그대로, 고치지 않은 사항은 새 판정으로 바뀐다
+    # 새 줄이 와서 다시 판정해도 고친 글과 근거는 그대로이고, AI가 낸 결정도 잠겨 있어 그대로다 (v0.3)
     send([lo_line(4, "배포 일정 이야기 4번"), lo_line(5, "배포 일정은 금요일로 하기로 결정")])
     pts = by_agenda(boards()[-1], 101)["decisionPoints"]
     assert pts[1]["decisionText"] == "배포 담당은 인프라 팀으로 확정" and pts[1]["evidenceSeqs"] == [3] and pts[1]["edited"], pts[1]
-    assert pts[0]["evidenceSeqs"] == [5] and pts[0]["edited"] is False and pts[2]["evidenceSeqs"] == [5], pts
+    assert pts[0]["evidenceSeqs"] == [3] and pts[0]["edited"] is False and pts[2]["evidenceSeqs"] == [3], "AI가 낸 결정은 잠겨 있다"
     assert reg.status(path)["agendaStatus"]["decided"] == 3, "상태 조회는 결정된 사항 수"
+
+    # 사용자가 정한 사항 상태: 결정을 미결로 정하면 보드에 바로 반영되고 안건 상태가 바뀐다. AI가 새 줄로 다시 판정해도 바뀌지 않는다
+    sedit = {"agendaId": 101, "decisionPointId": 9, "status": "UNDECIDED", "rev": 1}
+    assert reg.receive_status_edits(path, {"meetingId": mid, "edits": [sedit]}) == {"accepted": True, "result": "accepted", "applied": 1, "ignored": []}
+    assert reg.wait_idle(path) and pub.wait_idle()
+    a = by_agenda(boards()[-1], 101)
+    assert a["decisionPoints"][2]["status"] == "UNDECIDED" and a["decisionPoints"][2]["statusEdited"] is True, a["decisionPoints"][2]
+    assert [p["statusEdited"] for p in a["decisionPoints"]] == [False, False, True] and a["status"] != "DECIDED", "사항 하나가 미결이면 안건은 결정이 아니다"
+    n0 = len(boards())
+    r = reg.receive_status_edits(path, {"meetingId": mid, "edits": [sedit]})
+    assert r == {"accepted": True, "result": "stale", "applied": 0, "ignored": [{"decisionPointId": 9, "reason": "stale"}]}, r
+    assert reg.wait_idle(path) and pub.wait_idle() and len(boards()) == n0, "같은 지정을 다시 받아도 보드를 다시 보내지 않는다"
+    send([lo_line(6, "배포 일정 이야기 6번"), lo_line(7, "배포 일정은 다음 주로 하기로 결정")])
+    assert by_agenda(boards()[-1], 101)["decisionPoints"][2]["status"] == "UNDECIDED", "사용자가 정한 상태는 AI가 바꾸지 않는다"
+    # AUTO 로 풀면 AI 판정으로 돌아간다 (AI 결정 잠금도 풀려 새 판정이 반영된다)
+    assert reg.receive_status_edits(path, {"meetingId": mid, "edits": [dict(sedit, status="AUTO", rev=2)]})["applied"] == 1
+    assert reg.wait_idle(path) and pub.wait_idle()
+    a = by_agenda(boards()[-1], 101)
+    assert a["decisionPoints"][2]["status"] == "DECIDED" and a["decisionPoints"][2]["statusEdited"] is False and a["status"] == "DECIDED", a["decisionPoints"][2]
 
     # 잘못된 고침은 거절하고, 끝난 회의의 고침은 받지 않는다
     for bad in (dict(edit, decisionText="  ", rev=2), dict(edit, evidenceSeqs=["3"], rev=2), {k: v for k, v in edit.items() if k != "decisionPointId"}):
@@ -1692,9 +2121,21 @@ def test_decision_points_flow(cap):
         raise SystemExit("주소와 본문의 meetingId 불일치를 못 잡음")
     except AdapterError:
         pass
+    for bad in (dict(sedit, status="DISCUSSING", rev=9), dict(sedit, status="NOT_STARTED", rev=9), {k: v for k, v in sedit.items() if k != "status"}):
+        try:
+            reg.receive_status_edits(path, {"meetingId": mid, "edits": [bad]})
+            raise SystemExit("잘못된 상태 지정을 못 잡음")
+        except AdapterError:
+            pass
+    try:
+        reg.receive_status_edits("92", {"meetingId": mid, "edits": [dict(sedit, rev=9)]})
+        raise SystemExit("주소와 본문의 meetingId 불일치를 못 잡음")
+    except AdapterError:
+        pass
     reg.receive_event(path, {"meetingId": mid, "event": "end", "atMs": 100000})
     assert reg.wait_idle(path) and pub.wait_idle()
     assert reg.receive_decision_edits(path, {"meetingId": mid, "edits": [dict(edit, rev=3)]}) == {"accepted": False, "result": "ignored", "reason": "ended"}
+    assert reg.receive_status_edits(path, {"meetingId": mid, "edits": [dict(sedit, rev=9)]}) == {"accepted": False, "result": "ignored", "reason": "ended"}
     fin = by_agenda(boards()[-1], 101)
     assert fin["status"] == "DECIDED" and fin["decisionPoints"][1]["edited"] is True
 
@@ -1710,13 +2151,13 @@ def test_decision_points_examples():
     old = adapt_agendas(load("agendas-put.json"))
     assert all("points" not in a for a in old["agendas"]), "옛 모양(decisionPoint 문자열)은 전환 기간에 그대로 받는다"
     ids = {a["id"]: [p["id"] for p in a["points"]] for a in inp["agendas"]}
-    keys = {"decisionPointId", "status", "decisionText", "evidenceSeqs", "edited", "needsCheck"}
+    keys = {"decisionPointId", "status", "decisionText", "evidenceSeqs", "edited", "needsCheck", "statusEdited"}
 
     def check_board(ex, name, same_ids=False):
         for a in ex["agendas"]:
             pts = a["decisionPoints"]
             assert pts and all(set(p) == keys and p["decisionText"] for p in pts), (name, a["agendaId"])
-            assert all(p["evidenceSeqs"] for p in pts if p["status"] in (DECIDED, DECISION_CHECK)), "결정, 결정 확인 필요는 근거가 있다"
+            assert all(p["evidenceSeqs"] for p in pts if p["status"] in (DECIDED, DECISION_CHECK) and not p["statusEdited"]), "AI가 낸 결정, 결정 확인 필요는 근거가 있다 (사용자가 정한 결정은 비어도 된다)"
             sts = [p["status"] for p in pts]
             assert derive_status(sts, a["status"] != NOT_STARTED, a["agendaId"] == ex["currentAgendaId"]) == a["status"], (name, a["agendaId"])
             if a["status"] == NOT_STARTED:
@@ -1734,6 +2175,11 @@ def test_decision_points_examples():
     assert len(e) == 1 and e[0]["agenda_id"] == 102 and e[0]["point_id"] == 10 and e[0]["rev"] == 2
     p10 = next(p for a in ex["agendas"] if a["agendaId"] == 102 for p in a["decisionPoints"] if p["decisionPointId"] == 10)
     assert p10["edited"] is True and p10["decisionText"] == e[0]["text"] and p10["evidenceSeqs"] == e[0]["evidence_seqs"], "고친 결정 내용 예시와 보드 예시가 같다"
+    from input_adapter import adapt_status_edits
+    se = adapt_status_edits(load("status-edits-post.json"))["edits"]
+    assert len(se) == 1 and (se[0]["agenda_id"], se[0]["point_id"], se[0]["status"], se[0]["rev"]) == (102, 11, "DECIDED", 1)
+    p11 = next(p for a in ex["agendas"] if a["agendaId"] == 102 for p in a["decisionPoints"] if p["decisionPointId"] == 11)
+    assert p11["statusEdited"] is True and p11["status"] == se[0]["status"] and p11["needsCheck"] is True and p11["evidenceSeqs"] == [], "상태 지정 예시와 보드 예시가 같다"
 
 
 def test_api_decision_edits():
@@ -1762,6 +2208,533 @@ def test_api_decision_edits():
         main.registry.shutting_down = False
 
 
+def test_api_status_edits():
+    try:
+        from fastapi.testclient import TestClient
+    except ImportError:
+        return
+    from . import main
+    c = TestClient(main.app)
+    mid = "95"
+    url = f"/internal/meetings/{mid}/status-edits"
+    body = dict(load("status-edits-post.json"), meetingId=mid)
+    r = c.post(url, json=body)
+    assert r.status_code == 200 and r.json() == {"accepted": True, "result": "accepted", "applied": 1, "ignored": []}, r.text
+    r = c.post(url, json=body)
+    assert r.json() == {"accepted": True, "result": "stale", "applied": 0, "ignored": [{"decisionPointId": 11, "reason": "stale"}]}, r.text
+    assert c.put(url, json=body).status_code == 405                                      # 사용자가 정한 상태는 POST 만
+    r = c.post(url, json={"meetingId": mid, "edits": [{"agendaId": 102, "decisionPointId": 11, "status": "DISCUSSING", "rev": 5}]})
+    assert r.status_code == 400 and r.json()["error"] == "INVALID_INPUT" and "status" in r.json()["detail"], r.text
+    assert c.post(url.replace(mid, "96"), json=body).status_code == 400                  # 주소와 본문의 meetingId 불일치
+    main.registry.shutting_down = True
+    try:
+        assert c.post(url, json=body).status_code == 503
+        assert c.post(url, json=body).json()["error"] == "NOT_READY"
+    finally:
+        main.registry.shutting_down = False
+
+
+def test_parallel_config():
+    """AGENDA_PARALLEL: 기본은 차례로, 0/1만 받음, 인자가 환경변수보다 먼저"""
+    from .service import parallel_from_env
+    assert parallel_from_env({}) is False and parallel_from_env({"AGENDA_PARALLEL": "0"}) is False
+    assert parallel_from_env({"AGENDA_PARALLEL": " 1 "}) is True and parallel_from_env({"AGENDA_PARALLEL": ""}) is False
+    for bad in ("2", "true", "yes", "-1"):
+        try:
+            parallel_from_env({"AGENDA_PARALLEL": bad})
+            raise SystemExit(f"잘못된 설정을 못 잡음: {bad}")
+        except ConfigError:
+            pass
+    assert Registry(cfg_from_env({}), env={}).parallel is False
+    assert Registry(cfg_from_env({}), env={"AGENDA_PARALLEL": "1"}).parallel is True
+    assert Registry(cfg_from_env({}), env={"AGENDA_PARALLEL": "1"}, parallel=False).parallel is False
+    assert Registry(cfg_from_env({}), env={}, parallel=True).parallel is True
+
+
+def _normalize_board(x):
+    """시각이나 무작위 값이 들어간 칸(항목 id, version, 감지 시각)을 빼서 두 번의 실행을 비교할 수 있게 한다"""
+    if isinstance(x, dict):
+        return {k: _normalize_board(v) for k, v in x.items() if k not in ("id", "version", "detectedAt")}
+    if isinstance(x, list):
+        return [_normalize_board(v) for v in x]
+    return x
+
+
+def _run_boards(parallel, scenario):
+    """같은 입력을 차례로/동시에 처리했을 때 백엔드로 나간 보드를 모두 모은다 (모델 호출 없음)"""
+    from agenda_classifier import ClassifyCfg
+    from agenda_opinions import OpinionCfg
+    from agenda_todos import TodoCfg
+    sent = []
+    pub = Publisher("http://backend", sender=lambda url, p: (sent.append((url, p)) or (True, False, 200)), board_interval=0)
+    reg = Registry(cfg_from_env({}), publisher=pub, parallel=parallel, classify_cfg=ClassifyCfg(refresh_sec=0),
+                   opinion_cfg=OpinionCfg(min_new_lines=2), todo_cfg=TodoCfg(min_new_lines=2))
+    mid = 41
+    path = "41"
+    reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+    if scenario == "items":
+        reg.receive_agendas(path, dict(load("agendas-with-attendees-put.json"), meetingId=mid))
+        batches, end_ms = item_batches(mid, extra=3), 90000
+    else:
+        reg.receive_agendas(path, dict(load("agendas-put.json"), meetingId=mid))
+        batches, end_ms = agenda_batches(mid, minutes=4)[0], 240000
+    assert reg.wait_idle(path) and pub.wait_idle()
+    for b in batches:
+        reg.receive_batch(path, b)
+        assert reg.wait_idle(path) and pub.wait_idle()
+    reg.receive_event(path, {"meetingId": mid, "event": "end", "atMs": end_ms})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert reg.status(path)["errors"] == 0
+    out = {}
+    for u, p in sent:                                    # 백엔드로 나간 모든 종류(회의 중 요약, 안건 분류, 안건 보드)를 종류별로 모은다
+        out.setdefault(u.rsplit("/", 1)[1], []).append(_normalize_board(p))
+    return out
+
+
+def test_parallel_same_result():
+    """동시에 처리해도 백엔드로 나가는 보드가 차례로 처리한 것과 모두 같다 (모델 호출 없음)"""
+    for scenario in ("items", "summary"):
+        seq_all, par_all = _run_boards(False, scenario), _run_boards(True, scenario)
+        assert set(seq_all) == {"live-summary", "agenda-classification", "agenda-board"} or scenario == "items", set(seq_all)
+        assert seq_all == par_all, f"{scenario}: 동시 처리 결과가 차례 처리와 다름"
+        seq = seq_all["agenda-board"]
+        assert len(seq) >= 4, f"{scenario}: 보드가 너무 적어서 비교가 의미 없음 ({len(seq)})"
+        if scenario == "summary":
+            assert len(seq_all["live-summary"]) >= 2, "회의 중 요약이 거의 없으면 비교가 약함"
+        last = seq[-1]["agendas"]
+        if scenario == "items":
+            assert last[0]["opinions"] and last[0]["todos"], "의견과 할 일이 비어 있으면 비교가 약함"
+        else:
+            assert any(a["summary"] for a in last), "요약이 비어 있으면 비교가 약함"
+
+
+STAGE_ATTRS = (("status_judge", "agenda_status"), ("agenda_summarizer", "agenda_summary"), ("opinions", "agenda_opinions"),
+               ("todos", "agenda_todos"), ("offtopic", "agenda_offtopic"))
+
+
+def _stub_stages(reg, m, log, hook=None, fail=()):
+    """다섯 단계의 process 를 기록만 하는 것으로 바꾼다. 미결 안건 처리와 보드 만들기도 기록한다"""
+    for attr, name in STAGE_ATTRS:
+        def run(final=False, flush=False, _name=name):
+            log.append(("start", _name))
+            if hook:
+                hook(_name)
+            if _name in fail:
+                raise RuntimeError(f"{_name} down")
+            log.append(("end", _name))
+            return 0
+        getattr(m, attr).process = run
+    real_leftover = m.leftover.process
+    m.leftover.process = lambda final=False: (log.append(("start", "leftover")), real_leftover(final=final))[1]
+    reg._publish_board = lambda mm: log.append(("start", "board"))
+
+
+def test_parallel_runs_concurrently():
+    """동시 모드에서는 다섯 단계가 같은 시각에 돌고(장벽이 열려야 통과), 미결 안건과 보드는 모두 끝난 뒤에 한 번"""
+    reg = Registry(cfg_from_env({}), parallel=True)
+    mid = "m_par"
+    m = reg._get(mid)
+    log = []
+    barrier = threading.Barrier(5, timeout=5)
+    threads = set()
+
+    def hook(name):
+        threads.add(threading.current_thread().name)
+        barrier.wait()                                   # 다섯 단계가 모두 와야 열린다. 차례로 돌면 시간이 지나 BrokenBarrierError
+        if name == "agenda_todos":
+            time.sleep(0.3)                              # 한 단계를 일부러 늦게 끝낸다. 기다리지 않고 지나가면 미결 안건·보드가 먼저 시작한다
+    _stub_stages(reg, m, log, hook=hook)
+    reg.receive_batch(mid, empty_batch(mid, 1))
+    assert reg.wait_idle(mid, timeout=20)
+    assert reg.status(mid)["errors"] == 0, "다섯 단계가 동시에 돌지 않음"
+    assert len(threads) == 5, threads
+    kinds = [e for e in log]
+    ends = [i for i, e in enumerate(kinds) if e[0] == "end"]
+    assert len(ends) == 5
+    assert kinds.index(("start", "leftover")) > max(ends), "미결 안건 처리가 단계가 끝나기 전에 시작함"
+    assert kinds.index(("start", "board")) > kinds.index(("start", "leftover"))
+    assert kinds.count(("start", "board")) == 1, "보드는 한 번만"
+
+
+def test_coalesce_config():
+    from .service import coalesce_from_env
+    assert coalesce_from_env({}) == 1 and coalesce_from_env({"BATCH_COALESCE_MAX": ""}) == 1
+    assert coalesce_from_env({"BATCH_COALESCE_MAX": " 3 "}) == 3 and coalesce_from_env({"BATCH_COALESCE_MAX": "10"}) == 10
+    for bad in ("0", "11", "-1", "abc", "1.5", "true"):
+        try:
+            coalesce_from_env({"BATCH_COALESCE_MAX": bad})
+            raise SystemExit(f"잘못된 설정을 못 잡음: {bad}")
+        except ConfigError:
+            pass
+    assert Registry(cfg_from_env({}), env={}).coalesce_max == 1
+    assert Registry(cfg_from_env({}), env={"BATCH_COALESCE_MAX": "4"}).coalesce_max == 4
+    assert Registry(cfg_from_env({}), env={"BATCH_COALESCE_MAX": "4"}, coalesce_max=2).coalesce_max == 2
+
+
+def _backlog(coalesce_max, parallel=False, fail_first_live=False):
+    """일꾼이 멈춘 사이 대기열에 묶음 1, 2, (틱), 3 이 쌓인 뒤 일꾼을 시작해 처리 기록을 돌려준다 (모델 호출 없음)"""
+    reg = Registry(cfg_from_env({}), parallel=parallel, coalesce_max=coalesce_max)
+    mid = "m_coal"
+    m = reg._get(mid)
+    log = []
+
+    def live(b):
+        if b["seq"] == 3:
+            time.sleep(0.3)                                            # 마지막 묶음을 늦게 끝낸다. task_done 이 일찍 세어지면 wait_idle 이 먼저 돌아온다
+        log.append(("live", b["seq"]))
+        if fail_first_live and b["seq"] == 1:
+            raise RuntimeError("live down")
+    m.summarizer.receive = live
+    real_in = m.classifier.receive
+    m.classifier.receive = lambda b: (log.append(("cls_in", b["seq"])), real_in(b))[1]
+    m.classifier.process = lambda final=False: log.append(("cls_process",))
+    reg._agenda_steps = lambda mm, final=False, flush=False: log.append(("steps",))
+    gate = threading.Event()
+    m.worker = threading.Thread(target=gate.wait, daemon=True)         # 일꾼이 이미 있는 것처럼 두어 대기열에 쌓이게 한다
+    m.worker.start()
+    for n in (1, 2):
+        assert reg.receive_batch(mid, empty_batch(mid, n))["result"] == "accepted"
+    m.queue.put(("tick", None))
+    assert reg.receive_batch(mid, empty_batch(mid, 3))["result"] == "accepted"
+    gate.set()
+    m.worker.join()
+    m.worker = None
+    reg._ensure_worker(m)
+    assert reg.wait_idle(mid, timeout=20), "대기열이 비지 않음 (task_done 개수가 어긋남)"
+    return reg, mid, log
+
+
+def test_coalesce_backlog():
+    # 하나씩 (기본): 묶음마다 분류와 안건 단계를 한 번씩
+    reg, mid, log = _backlog(1)
+    assert log == [("live", 1), ("cls_in", 1), ("cls_process",), ("steps",), ("live", 2), ("cls_in", 2), ("cls_process",), ("steps",),
+                   ("cls_process",), ("steps",), ("live", 3), ("cls_in", 3), ("cls_process",), ("steps",)], log
+    assert reg.status(mid)["errors"] == 0
+    # 합치기: 묶음 1, 2 는 한 번에, 틱은 그 자리에서(순서 유지), 묶음 3 은 그 뒤에
+    reg, mid, log = _backlog(5)
+    assert log == [("live", 1), ("live", 2), ("cls_in", 1), ("cls_in", 2), ("cls_process",), ("steps",),
+                   ("cls_process",), ("steps",),
+                   ("live", 3), ("cls_in", 3), ("cls_process",), ("steps",)], log
+    assert reg.status(mid)["errors"] == 0
+    # 최대 개수: 2 면 묶음 1, 2 까지만 모은다 (같은 결과), 상한이 1 이면 합치지 않는다
+    reg, mid, log = _backlog(2)
+    assert log.count(("cls_process",)) == 3 and log[:2] == [("live", 1), ("live", 2)], log
+    # 동시 모드에서도 같은 순서와 개수
+    reg, mid, log = _backlog(5, parallel=True)
+    assert sorted(log) == sorted([("live", 1), ("live", 2), ("live", 3), ("cls_in", 1), ("cls_in", 2), ("cls_in", 3)]
+                                 + [("cls_process",)] * 3 + [("steps",)] * 3), log
+    assert [e for e in log if e[0] == "cls_in"] == [("cls_in", 1), ("cls_in", 2), ("cls_in", 3)]
+    assert reg.status(mid)["errors"] == 0
+
+
+def test_coalesce_isolated():
+    """합친 묶음 중 하나의 회의 중 요약이 실패해도 나머지 묶음은 들어가고 분류와 안건 단계는 그대로 간다"""
+    reg, mid, log = _backlog(5, fail_first_live=True)
+    assert ("live", 2) in log and ("cls_in", 1) in log and ("cls_in", 2) in log, log
+    assert log.count(("cls_process",)) == 3 and log.count(("steps",)) == 3, log
+    assert reg.status(mid)["errors"] == 1, reg.status(mid)["errors"]
+
+
+def test_live_runs_with_classify():
+    """동시 모드에서는 회의 중 요약과 분류가 같은 시각에 돌고, 둘 다 끝나야 다음으로 간다. 차례 모드에서는 요약이 먼저"""
+    for parallel in (True, False):
+        reg = Registry(cfg_from_env({}), parallel=parallel)
+        mid = "m_live"
+        m = reg._get(mid)
+        log = []
+        barrier = threading.Barrier(2, timeout=5)
+
+        def meet(name):
+            log.append(("start", name))
+            if parallel:
+                barrier.wait()                           # 요약과 분류가 모두 와야 열린다. 차례로 돌면 BrokenBarrierError
+                if name == "live":
+                    time.sleep(0.3)                      # 요약을 일부러 늦게 끝낸다. 기다리지 않고 지나가면 wait_idle 이 먼저 돌아온다
+            log.append(("end", name))
+        m.summarizer.receive = lambda payload: meet("live")
+        m.summarizer.finish = lambda: meet("live")
+        real_process = m.classifier.process
+        m.classifier.process = lambda final=False: (meet("classify"), real_process(final=final))[1]
+        reg._agenda_steps = lambda mm, final=False, flush=False: log.append(("start", "agenda_steps"))
+        reg.receive_batch(mid, empty_batch(mid, 1))
+        assert reg.wait_idle(mid, timeout=20)
+        assert reg.status(mid)["errors"] == 0, f"parallel={parallel}: 요약과 분류가 동시에 돌지 않음"
+        assert ("end", "live") in log, "wait_idle 이 돌아왔는데 회의 중 요약이 아직 안 끝남"
+        if parallel:
+            assert log.index(("start", "classify")) < log.index(("end", "live")) and log.index(("start", "live")) < log.index(("end", "classify"))
+        else:
+            assert log[:4] == [("start", "live"), ("end", "live"), ("start", "classify"), ("end", "classify")], log
+        assert log.index(("start", "agenda_steps")) > log.index(("end", "classify"))
+        # 끝날 때도 같다
+        log.clear()
+        barrier.reset()
+        reg.receive_event(mid, {"meetingId": mid, "event": "end", "atMs": 1000})
+        assert reg.wait_idle(mid, timeout=20)
+        assert reg.status(mid)["errors"] == 0 and ("end", "live") in log and ("end", "classify") in log, log
+
+
+def test_sequential_order_kept():
+    """차례 모드(기본)에서는 지금처럼 상태 -> 요약 -> 의견 -> 할 일 -> 주제 변경 -> 미결 -> 보드 순서, 한 번에 하나씩"""
+    reg = Registry(cfg_from_env({}))
+    mid = "m_seq"
+    m = reg._get(mid)
+    log = []
+    _stub_stages(reg, m, log)
+    reg.receive_batch(mid, empty_batch(mid, 1))
+    assert reg.wait_idle(mid, timeout=20)
+    assert log == [("start", "agenda_status"), ("end", "agenda_status"), ("start", "agenda_summary"), ("end", "agenda_summary"),
+                   ("start", "agenda_opinions"), ("end", "agenda_opinions"), ("start", "agenda_todos"), ("end", "agenda_todos"),
+                   ("start", "agenda_offtopic"), ("end", "agenda_offtopic"), ("start", "leftover"), ("start", "board")], log
+
+
+def test_parallel_isolated():
+    """동시 모드에서 단계가 실패해도 나머지 단계와 보드 전송은 계속되고, 실패 횟수는 정확히 센다"""
+    for fail in (("agenda_summary",), ("agenda_status", "agenda_opinions", "agenda_todos"), tuple(n for _, n in STAGE_ATTRS)):
+        reg = Registry(cfg_from_env({}), parallel=True)
+        mid = "m_pi"
+        m = reg._get(mid)
+        log = []
+        _stub_stages(reg, m, log, fail=fail)
+        for n in (1, 2, 3):
+            reg.receive_batch(mid, empty_batch(mid, n))
+        assert reg.wait_idle(mid, timeout=20)
+        assert reg.status(mid)["errors"] == 3 * len(fail), (fail, reg.status(mid)["errors"])
+        done = {name for kind, name in log if kind == "end"}
+        assert done == {n for _, n in STAGE_ATTRS} - set(fail), done
+        assert log.count(("start", "board")) == 3 and log.count(("start", "leftover")) == 3, "실패해도 미결 안건과 보드는 계속"
+    # 실제 처리 흐름에서도: 요약 단계가 계속 실패해도 분류와 다른 단계는 끝까지 돈다
+    sent = []
+    pub = Publisher("http://backend", sender=lambda url, p: (sent.append((url, p)) or (True, False, 200)), board_interval=0)
+    reg = Registry(cfg_from_env({}), publisher=pub, parallel=True, summarize_llm=lambda user: 1 / 0)
+    mid = "m_pi2"
+    reg.receive_event(mid, {"meetingId": mid, "event": "start", "atMs": 0})
+    reg.receive_agendas(mid, dict(load("agendas-put.json"), meetingId=mid))
+    batches, total = agenda_batches(mid, minutes=3)
+    for b in batches:
+        reg.receive_batch(mid, b)
+        reg.wait_idle(mid)
+    reg.receive_event(mid, {"meetingId": mid, "event": "end", "atMs": 180000})
+    assert reg.wait_idle(mid) and pub.wait_idle()
+    cls = [p for u, p in sent if u.endswith("/agenda-classification")]
+    assert sorted(x["seq"] for p in cls for x in p["lines"]) == list(range(1, total + 1))
+    assert reg.status(mid)["agendaSummary"]["halted"] == "연속 실패"
+
+
+def test_terms_config():
+    """TRANSCRIPT_TERMS 설정: 기본 꺼짐, 틀린 값·없는 용어집·깨진 용어집은 시작할 때 설정 오류. 보내는 주소는 TRANSCRIPT_TERMS_PATH 로 바꿀 수 있다"""
+    import tempfile
+    from .service import terms_from_env
+    from .publisher import TRANSCRIPT_TERMS
+    assert terms_from_env({}) == (None, None) and terms_from_env({"TRANSCRIPT_TERMS": "0"}) == (None, None)
+    assert terms_from_env({"TRANSCRIPT_TERMS": " 0 ", "TRANSCRIPT_TERMS_GLOSSARY_PATH": "/없는/경로"}) == (None, None), "꺼져 있으면 용어집은 보지 않는다"
+    cfg, g = terms_from_env({"TRANSCRIPT_TERMS": "1", "LLM_PROVIDER": "gemini", "LLM_MODEL": "m"})
+    assert (cfg.provider, cfg.model, cfg.refresh_sec, cfg.max_calls, len(g)) == ("gemini", "m", 60, 400, 0)
+    with tempfile.TemporaryDirectory() as d:
+        ok = os.path.join(d, "g.json")
+        json.dump({"terms": [{"term": "리텐션", "name": "리텐션 (Retention)", "aliases": ["retention"], "explain": "다시 찾는 비율이에요."}]},
+                  open(ok, "w", encoding="utf-8"), ensure_ascii=False)
+        cfg, g = terms_from_env({"TRANSCRIPT_TERMS": "1", "TRANSCRIPT_TERMS_GLOSSARY_PATH": ok, "TRANSCRIPT_TERMS_REFRESH_SEC": "30",
+                                 "MAX_TRANSCRIPT_TERMS_CALLS_PER_MEETING": "5"})
+        assert (cfg.refresh_sec, cfg.max_calls, len(g)) == (30, 5, 1)
+        broken = os.path.join(d, "b.json")
+        open(broken, "w", encoding="utf-8").write("{ 깨짐")
+        bad_name = os.path.join(d, "n.json")
+        json.dump({"terms": [{"term": "리텐션", "name": "가", "explain": "x 뜻이에요."}]}, open(bad_name, "w", encoding="utf-8"), ensure_ascii=False)
+        for env in ({"TRANSCRIPT_TERMS": "2"}, {"TRANSCRIPT_TERMS": "on"}, {"TRANSCRIPT_TERMS": "1", "TRANSCRIPT_TERMS_REFRESH_SEC": "x"},
+                    {"TRANSCRIPT_TERMS": "1", "MAX_TRANSCRIPT_TERMS_CALLS_PER_MEETING": "x"},
+                    {"TRANSCRIPT_TERMS": "1", "TRANSCRIPT_TERMS_GLOSSARY_PATH": os.path.join(d, "없음.json")},
+                    {"TRANSCRIPT_TERMS": "1", "TRANSCRIPT_TERMS_GLOSSARY_PATH": broken},
+                    {"TRANSCRIPT_TERMS": "1", "TRANSCRIPT_TERMS_GLOSSARY_PATH": bad_name}):
+            try:
+                terms_from_env(env)
+                raise SystemExit(f"잘못된 설정을 못 잡음: {env}")
+            except ConfigError:
+                pass
+    assert Publisher.from_env({"BACKEND_BASE_URL": "http://b"}).paths[TRANSCRIPT_TERMS] == "/internal/meetings/{meeting_id}/transcript-terms"
+    assert Publisher.from_env({"BACKEND_BASE_URL": "http://b", "TRANSCRIPT_TERMS_PATH": "/x/{meeting_id}"}).paths[TRANSCRIPT_TERMS] == "/x/{meeting_id}"
+
+
+def test_transcript_terms_flow(cap):
+    """전사 속 용어(TRANSCRIPT_TERMS=1): 용어집 길과 모델 길로 찾은 용어 목록을 안건과 상관없이 따로 보낸다.
+    안건 보드에는 용어 칸이 없다. 목록이 같으면 다시 보내지 않고, 회의가 끝나면 final 로 한 번 보낸다.
+    꺼져 있으면(기본) 아무것도 보내지 않는다. 모델 실패는 다른 결과와 용어집 길을 막지 않는다"""
+    from agenda_classifier import ClassifyCfg
+    from transcript_terms import Glossary, TermsCfg, term_id
+    import re as _re
+
+    def fake_llm(user):
+        out = []
+        for m in _re.finditer(r"^\[(\d+)\] \d\d:\d\d (.*)$", user.split("[전사]\n", 1)[-1], _re.M):
+            if "코호트" in m.group(2):
+                out.append({"term": "코호트", "meaning": "비슷한 조건의 사용자 묶음이에요.", "evidence": [[int(m.group(1)), int(m.group(1))]], "confident": True})
+        return json.dumps({"terms": out}, ensure_ascii=False)
+
+    glossary = Glossary([{"term": "리텐션", "name": "리텐션 (Retention)", "aliases": ["retention"], "explain": "다시 찾는 사용자 비율이에요."},
+                         {"term": "KPI", "explain": "목표 달성 정도를 재는 핵심 지표예요."}])
+
+    def line(seq, text):
+        return {"seq": seq, "startMs": (seq - 1) * 4000, "endMs": (seq - 1) * 4000 + 3000, "text": text, "kind": None,
+                "lowConfidence": False, "recovered": False, "manual": False}
+    lines = [line(1, "리텐션이 제일 중요해요"), line(2, "코호트로 나눠서 볼까요"), line(3, "retention 지표도 같이 봐요")]
+
+    def build(**kw):
+        sent = []
+        pub = Publisher("http://backend", sender=lambda url, p: (sent.append((url, p)) or (True, False, 200)), board_interval=0, terms_interval=0)
+        reg = Registry(cfg_from_env({}), publisher=pub, classify_cfg=ClassifyCfg(refresh_sec=0), **kw)
+        return (reg, pub, lambda: [p for u, p in sent if u.endswith("/agenda-board")],
+                lambda: [(u, p) for u, p in sent if "/transcript-terms" in u])
+
+    expect = [{"id": term_id("리텐션"), "term": "리텐션", "name": "리텐션 (Retention)", "aliases": ["retention"], "text": "다시 찾는 사용자 비율이에요.",
+               "origin": "GLOSSARY", "firstSeq": 1},
+              {"id": term_id("코호트"), "term": "코호트", "aliases": [], "text": "비슷한 조건의 사용자 묶음이에요.", "origin": "AI_EXPLAIN", "firstSeq": 2}]
+
+    # 1) 안건이 없는 회의: 안건 보드는 나가지 않아도 용어 목록은 나간다
+    reg, pub, boards, terms_sent = build(terms_cfg=TermsCfg(min_new_lines=1), terms_llm=fake_llm, terms_glossary=glossary)
+    mid, path = 61, "61"
+    reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert terms_sent() == [], "찾은 용어가 없으면 보내지 않는다"
+    reg.receive_batch(path, {"meetingId": mid, "batch": 1, "lines": lines, "edits": []})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert boards() == [], "안건이 없으면 안건 보드는 지금처럼 나가지 않는다"
+    got = terms_sent()
+    # 용어집 길을 보낸 뒤 모델 길을 보낸다. 모델이 빨라 앞의 것이 아직 안 나갔으면 새 목록 하나로 합쳐질 수 있다(명세 3장). 순서는 7번에서 본다
+    n1 = len(got)
+    assert n1 in (1, 2) and all(u == "http://backend/internal/meetings/61/transcript-terms" for u, _ in got), got
+    assert n1 == 1 or [t["term"] for t in got[0][1]["terms"]] == ["리텐션"], got
+    p = got[-1][1]
+    assert p["meetingId"] == mid and isinstance(p["version"], int) and p["final"] is False and p["terms"] == expect, p
+    st = reg.status(path)["transcriptTerms"]
+    assert st["terms"] == 2 and st["fromGlossary"] == 1 and st["fromAi"] == 1 and st["calls"] == 1, st
+
+    # 2) 목록이 같으면 다시 보내지 않고, 바뀌면 version 이 커진다
+    reg.receive_batch(path, {"meetingId": mid, "batch": 2, "lines": [line(4, "리텐션 얘기를 또 해요")], "edits": []})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert len(terms_sent()) == n1, "같은 목록을 다시 보냄"
+    reg.receive_batch(path, {"meetingId": mid, "batch": 3, "lines": [line(5, "KPI 도 정해야죠")], "edits": []})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    got = terms_sent()
+    assert len(got) == n1 + 1 and got[-1][1]["version"] > got[-2][1]["version"] and [t["term"] for t in got[-1][1]["terms"]] == ["리텐션", "코호트", "KPI"]
+
+    # 3) 회의가 끝나면 바뀐 것이 없어도 final 로 한 번 보낸다. 로그와 상태에 용어·뜻이 남지 않는다
+    reg.receive_event(path, {"meetingId": mid, "event": "end", "atMs": 30000})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    got = terms_sent()
+    assert len(got) == n1 + 2 and got[-1][1]["final"] is True and got[-1][1]["terms"] == got[-2][1]["terms"] and got[-1][1]["version"] > got[-2][1]["version"]
+    st = reg.status(path)
+    assert st["errors"] == 0 and st["transcriptTerms"]["halted"] is None, st
+    dump = json.dumps(st, ensure_ascii=False) + "\n".join(cap.rows)
+    for secret in ("리텐션", "코호트", "다시 찾는 사용자", "묶음이에요"):
+        assert secret not in dump, f"로그나 상태에 내용이 남음: {secret}"
+
+    # 4) 안건이 있는 회의: 안건 보드에는 용어 칸이 없고, 용어 목록은 따로 나간다
+    reg, pub, boards, terms_sent = build(terms_cfg=TermsCfg(min_new_lines=1), terms_llm=fake_llm, terms_glossary=glossary)
+    mid, path = 62, "62"
+    reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+    reg.receive_agendas(path, dict(load("agendas-with-attendees-put.json"), meetingId=mid))
+    reg.receive_batch(path, {"meetingId": mid, "batch": 1, "lines": lines, "edits": []})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert boards() and all("hints" not in b and "terms" not in b for b in boards())
+    assert terms_sent()[-1][1]["terms"] == expect
+
+    # 5) 꺼진 서버(기본): 용어 목록을 보내지 않고 상태도 null
+    reg, pub, boards, terms_sent = build()
+    mid, path = 63, "63"
+    reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+    reg.receive_agendas(path, dict(load("agendas-with-attendees-put.json"), meetingId=mid))
+    reg.receive_batch(path, {"meetingId": mid, "batch": 1, "lines": lines, "edits": []})
+    reg.receive_event(path, {"meetingId": mid, "event": "end", "atMs": 30000})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert boards() and terms_sent() == [] and reg.status(path)["transcriptTerms"] is None
+
+    # 6) 모델이 계속 실패해도 안건 보드와 용어집 길의 용어는 나간다
+    def boom(user):
+        raise RuntimeError("모델 오류")
+    reg, pub, boards, terms_sent = build(terms_cfg=TermsCfg(min_new_lines=1), terms_llm=boom, terms_glossary=glossary)
+    mid, path = 64, "64"
+    reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+    reg.receive_agendas(path, dict(load("agendas-with-attendees-put.json"), meetingId=mid))
+    reg.receive_batch(path, {"meetingId": mid, "batch": 1, "lines": lines, "edits": []})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert boards() and [t["term"] for t in terms_sent()[-1][1]["terms"]] == ["리텐션"]
+    st = reg.status(path)["transcriptTerms"]
+    assert st["errors"] >= 1 and st["fromGlossary"] == 1 and reg.status(path)["agendaClassification"]["errors"] == 0, st
+
+
+    # 7) 용어는 분류 모델 호출을 기다리지 않는다. 분류 모델이 멈춰 있어도 용어집 용어가 먼저, 이어서 모델 길 용어도 나간다
+    #    (용어는 안건 쪽과 따로 줄 저장소·대기열·일꾼을 쓴다. 안건 제목을 읽을 때 분류기 락에 막히지 않아야 한다)
+    from agenda_classifier import make_llm as classify_make_llm
+    echo_classify = classify_make_llm(ClassifyCfg())
+    gate = threading.Event()
+
+    def slow_classify(user):
+        assert gate.wait(10), "시험이 분류 모델을 풀어 주지 않음"
+        return echo_classify(user)
+
+    def wait_for(cond, sec=5):
+        deadline = time.time() + sec
+        while time.time() < deadline and not cond():
+            time.sleep(0.02)
+        return cond()
+    terms_gate = threading.Event()
+
+    def slow_terms(user):
+        assert terms_gate.wait(10), "시험이 용어 모델을 풀어 주지 않음"
+        return fake_llm(user)
+    sent = []
+    pub = Publisher("http://backend", sender=lambda url, p: (sent.append((url, p)) or (True, False, 200)), board_interval=0, terms_interval=0)
+    reg = Registry(cfg_from_env({}), publisher=pub, classify_cfg=ClassifyCfg(refresh_sec=0), classify_llm=slow_classify,
+                   terms_cfg=TermsCfg(min_new_lines=1), terms_llm=slow_terms, terms_glossary=glossary)
+    mid, path = 65, "65"
+    term_puts = lambda: [p for u, p in sent if "/transcript-terms" in u]   # noqa: E731
+    reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+    reg.receive_agendas(path, dict(load("agendas-with-attendees-put.json"), meetingId=mid))
+    reg.receive_batch(path, {"meetingId": mid, "batch": 1, "lines": lines, "edits": []})
+    assert wait_for(lambda: term_puts()), ("분류·용어 모델이 멈춰 있어도 용어집 용어는 먼저 나가야 함", sent)
+    assert [t["term"] for t in term_puts()[0]["terms"]] == ["리텐션"], term_puts()
+    terms_gate.set()                                             # 용어 모델만 푼다. 분류 모델은 아직 멈춰 있다
+    assert wait_for(lambda: [t["term"] for t in term_puts()[-1]["terms"]] == ["리텐션", "코호트"]), \
+        ("분류 모델을 기다리지 않고 모델 길 용어도 나가야 함", term_puts())
+    assert not any(u.endswith("/agenda-classification") for u, _ in sent), "분류가 끝나기 전이어야 함"
+    gate.set()
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert any(u.endswith("/agenda-classification") for u, _ in sent)
+    assert reg.status(path)["errors"] == 0
+
+    # 8) 안건 쪽(분류 모델)이 멈춰 줄 묶음이 안건 대기열에 밀려도 용어는 계속 나가고,
+    #    회의가 끝나면 안건 쪽을 기다리지 않고 용어 final 이 나간다
+    gate2 = threading.Event()
+    classify_hits = []
+
+    def stuck_classify(user):
+        classify_hits.append(1)
+        assert gate2.wait(10), "시험이 분류 모델을 풀어 주지 않음"
+        return echo_classify(user)
+    sent = []
+    pub = Publisher("http://backend", sender=lambda url, p: (sent.append((url, p)) or (True, False, 200)), board_interval=0, terms_interval=0)
+    reg = Registry(cfg_from_env({}), publisher=pub, classify_cfg=ClassifyCfg(refresh_sec=0), classify_llm=stuck_classify,
+                   terms_cfg=TermsCfg(min_new_lines=1), terms_llm=fake_llm, terms_glossary=glossary)
+    mid, path = 66, "66"
+    reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+    reg.receive_agendas(path, dict(load("agendas-with-attendees-put.json"), meetingId=mid))
+    reg.receive_batch(path, {"meetingId": mid, "batch": 1, "lines": [line(1, "첫 안건부터 볼게요")], "edits": []})
+    reg.receive_batch(path, {"meetingId": mid, "batch": 2, "lines": [line(2, "코호트로 나눠서 볼까요")], "edits": []})
+    reg.receive_batch(path, {"meetingId": mid, "batch": 3, "lines": [line(3, "KPI 도 정해야죠")], "edits": []})
+    # 밀린 묶음은 한꺼번에 넣고 용어집 길부터 돌므로 목록 순서는 찾은 순서다(KPI 가 먼저일 수 있다)
+    assert wait_for(lambda: term_puts() and sorted(t["term"] for t in term_puts()[-1]["terms"]) == ["KPI", "코호트"]), \
+        ("안건 쪽이 멈춰 묶음이 밀려도 용어는 나가야 함", term_puts())
+    reg.receive_event(path, {"meetingId": mid, "event": "end", "atMs": 30000})
+    assert wait_for(lambda: term_puts() and term_puts()[-1]["final"] is True), "안건 쪽을 기다리지 않고 용어 final 이 나가야 함"
+    assert classify_hits and reg.meetings[path].queue.unfinished_tasks >= 3, \
+        ("시험 조건: 분류 모델이 멈춰 있고 안건 대기열에 묶음·종료가 남아 있어야 함", len(classify_hits), reg.meetings[path].queue.unfinished_tasks)
+    assert not any(u.endswith("/agenda-classification") for u, _ in sent), "안건 쪽은 아직 끝나지 않았어야 함"
+    gate2.set()
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert any(u.endswith("/agenda-classification") for u, _ in sent)
+    finals = [p for p in term_puts() if p["final"]]
+    assert len(finals) == 1 and term_puts()[-1]["final"] is True, "용어 final 은 한 번, 마지막에"
+    assert reg.status(path)["errors"] == 0 and reg.status(path)["transcriptTerms"]["calls"] >= 1
+
 def main():
     cap = Capture()
     logging.getLogger("ai-service").addHandler(cap)
@@ -1769,14 +2742,26 @@ def main():
     logging.getLogger("ai-service.publisher").setLevel(logging.DEBUG)
     test_config()
     test_flow(cap)
+    test_meeting_cleanup()
+    test_duplicate_seq(cap)
     test_live_publish(cap)
     test_agenda_flow(cap)
     test_agenda_rejects_and_not_ready()
     test_agenda_worker_isolated()
+    test_status_recheck_config()
     test_summary_config()
     test_agenda_summary_flow(cap)
     test_agenda_summary_end()
     test_agenda_summary_isolated()
+    test_parallel_config()
+    test_parallel_same_result()
+    test_parallel_runs_concurrently()
+    test_live_runs_with_classify()
+    test_sequential_order_kept()
+    test_parallel_isolated()
+    test_coalesce_config()
+    test_coalesce_backlog()
+    test_coalesce_isolated()
     test_publisher_board()
     test_classify_config()
     test_publisher_classification()
@@ -1786,6 +2771,7 @@ def main():
     test_rejects_and_warnings()
     test_failure_does_not_stop_worker()
     test_metrics()
+    test_cache_usage()
     test_llm_operation_hook()
     test_api()
     test_api_agenda()
@@ -1795,8 +2781,11 @@ def main():
     test_agenda_items_isolated()
     test_api_item_edits()
     test_api_decision_edits()
+    test_api_status_edits()
     test_offtopic_cfg()
     test_agenda_offtopic_flow(cap)
+    test_terms_config()
+    test_transcript_terms_flow(cap)
     test_agenda_offtopic_isolated()
     test_api_offtopic_action()
     test_agenda_leftover_flow(cap)
@@ -1810,13 +2799,14 @@ def main():
     test_decision_points_examples()
     test_api_end_request()
     test_numeric_meeting_id()
+    test_call_limit()
     print("수신 서버 자체 시험 통과 (설정, 묶음 번호 409, 요약 전송·재시도, 503, 잘못된 요청, 처리 실패, 토큰 지표, 로그에 전사 내용 없음, HTTP, "
           "안건 분류: 안건 목록·고친 분류 받기, 바뀐 줄만 전송, 고정, 종료 final, 실패 격리, 합쳐 보내기, 숫자 meetingId, "
           "안건 요약: 안건 보드 전송, 고친 요약 받기, 실패 격리, 1초 간격, "
           "의견·할 일: 참석자 명단 받기, 고친 항목 받기, 이름 다시 맞추기, 실패 격리, "
           "주제 변경: 새 안건 제안 보드 전송, 무시와 재알림, 종료 시 거둠, 제목 실패 격리, 무시 요청 HTTP, "
           "미결 안건: 종료 버튼 목록, flush, 이어서 논의하기, 종료 시 마지막 값, 빈 목록, 실패 격리, 요청 HTTP, "
-          "오늘 회의 요약: 정리본 칸, 이월 후보 일치, 이어서 논의하기로 거둠, 종료 시 마지막 값, 실패 격리)")
+          "오늘 회의 요약: 정리본 칸, 이월 후보 일치, 이어서 논의하기로 거둠, 종료 시 마지막 값, 실패 격리, 모델 호출 동시 수 상한)")
 
 
 if __name__ == "__main__":

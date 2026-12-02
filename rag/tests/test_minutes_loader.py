@@ -186,3 +186,41 @@ def test_머리글_바닥글이_없거나_비면_넣지_않는다(header, footer
 def test_표_경계(content, lines):
     m = dict(copy.deepcopy(TABLED), header=None, footer=None, sections=[{"title": "표", "content": content}])
     assert [p.content for p in load_minutes(m).pieces] == lines
+
+
+# 회의록 초안이 필드 안에서 안건·담당자 등으로 묶은 글 (명세 5.4, SCRUM-149)
+@pytest.mark.parametrize("content, lines", [
+    ("- 배포 일정\n  - 목요일로 정함\n  - QA 일정과 겹친다는 우려\n- 예산\n  - 월 사용량을 보고 정함\n- 작성자가 새로 쓴 줄",
+     ["배포 일정: 목요일로 정함", "배포 일정: QA 일정과 겹친다는 우려", "예산: 월 사용량을 보고 정함", "작성자가 새로 쓴 줄"]),
+    ("- 배포 일정: 목요일로 정함\n- 예산: 월 사용량을 보고 정함",                                   # 예전 형식은 그대로
+     ["배포 일정: 목요일로 정함", "예산: 월 사용량을 보고 정함"]),
+    ("- a\n  - b\n    - c\n  - d\n- e", ["a: b: c", "a: d", "e"]),                               # 여러 단계
+    ("- 김철수\n\t- QA 일정표 공유", ["김철수: QA 일정표 공유"]),                                    # 탭 들여쓰기
+    ("- 묶음\n  - x\n| 열 |\n|---|\n| 1 |\n  - 표 뒤 줄", ["묶음: x", "열: 1", "표 뒤 줄"]),          # 표가 위 줄을 끊는다
+    ("- 하위 줄 없는 제목\n- 해당 내용 없음", ["하위 줄 없는 제목"]),
+])
+def test_들여_쓴_줄은_위_줄을_붙여_넣고_위_줄은_따로_넣지_않는다(content, lines):
+    m = dict(copy.deepcopy(TABLED), header=None, footer=None, sections=[{"title": "안건별 논의", "content": content}])
+    assert [p.content for p in load_minutes(m).pieces] == lines
+
+
+# 기록 방식별 모양 (회의록 초안 명세 v0.9 7.2, 4.1)
+@pytest.mark.parametrize("content, lines", [
+    ("1. 배포 일정\n   - 목요일로 정함\n   - QA 일정과 겹친다는 우려\n2. 예산\n   - 월 사용량을 보고 정함\n- 새로 쓴 줄",
+     ["배포 일정: 목요일로 정함", "배포 일정: QA 일정과 겹친다는 우려", "예산: 월 사용량을 보고 정함", "새로 쓴 줄"]),   # 목록형
+    ("1. 김철수\n   - [ ] QA 일정표 공유\n   - [x] 결과 보고\n- [ ] 식당 후보 알아보기",
+     ["김철수: QA 일정표 공유", "김철수: 결과 보고", "식당 후보 알아보기"]),                                        # 체크리스트형
+    ("9. 아홉\n   - a\n10. 열\n    - b", ["아홉: a", "열: b"]),                                                    # 번호 폭 4칸
+    ("1) 괄호 번호\n   - a", ["괄호 번호: a"]),
+    ("**배포 일정**\n목요일로 정함. QA는 수요일까지.\n\n**예산**\n월 사용량을 보고 정함.\n\n새로 쓴 줄.",
+     ["배포 일정: 목요일로 정함. QA는 수요일까지.", "예산: 월 사용량을 보고 정함.", "새로 쓴 줄."]),             # 자유 입력형
+    ("**아래 줄 없는 제목**\n\n**다음 제목**\n글", ["아래 줄 없는 제목", "다음 제목: 글"]),
+    ("**제목**\n**바로 다음 제목**", ["제목", "바로 다음 제목"]),
+    ("**제목**\n| 열 |\n|---|\n| 1 |\n표 뒤 줄", ["제목", "열: 1", "표 뒤 줄"]),                                    # 표가 제목을 끊는다
+    ("배포 일정: 목요일로 정함.", ["배포 일정: 목요일로 정함."]),                                                 # 묶지 않은 문단
+    ("3.5% 늘었다\n2026년 계획", ["3.5% 늘었다", "2026년 계획"]),                                                 # 번호가 아닌 숫자
+    ("- 배포 일정\n\n  - 빈 줄 뒤 하위 줄", ["배포 일정: 빈 줄 뒤 하위 줄"]),
+])
+def test_번호_체크박스_굵은_제목을_읽는다(content, lines):
+    m = dict(copy.deepcopy(TABLED), header=None, footer=None, sections=[{"title": "필드", "content": content}])
+    assert [p.content for p in load_minutes(m).pieces] == lines

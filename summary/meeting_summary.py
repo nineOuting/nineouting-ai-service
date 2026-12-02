@@ -15,12 +15,21 @@
 import argparse
 import datetime
 import json
+import logging
 import os
 import re
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:                  # summary 폴더에서 직접 돌리는 도구도 shared 를 불러올 수 있게 한다
+    sys.path.insert(0, ROOT)
+from shared.masking import masked_call  # noqa: E402  (표준 라이브러리만 쓴다)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+from call_limit import LIMITER as CALL_LIMITER, CallQueueTimeout  # noqa: E402  (모델 호출 전체 동시 수 상한)
+
 HEDGE = re.compile(r"STT|불확실|불명확")          # 프롬프트 규칙 4와 같은 말
 RECOVERED_DELAY_MS = 2000                          # recovered 줄은 말소리 끝 약 2초 뒤 도착 (규격 문서)
 
@@ -72,11 +81,21 @@ class TranscriptStore:
         self.rev = {}
         self.deleted = set()
         self.pending = {}                 # 아직 안 온 줄에 대한 수정 (줄이 오면 적용)
+        self.conflicts = 0                # 이미 받은 줄 번호로 다른 내용의 줄이 다시 와서 새 줄을 무시한 횟수
 
     def apply_batch(self, batch):
+        before = self.conflicts
         for ln in batch.get("lines", []):
             i = ln["id"]
             if i in self.deleted:
+                continue
+            old = self.lines.get(i)
+            if old is not None:
+                # 줄은 번호마다 한 번만 온다. 같은 번호가 다시 오면 이미 받은 줄을 지키고 새 줄은 버린다 (덮어쓰면 앞서 낸 요약·분류의
+                # 근거 번호가 다른 말을 가리킨다). 같은 내용을 다시 받은 것(재전송)이나 사람이 고친 줄은 조용히 넘어간다.
+                # 내용이 다르면(STT가 줄 번호를 1부터 다시 센 경우 등) 세어 두었다가 알린다.
+                if old["start_ms"] != ln["start_ms"] or (self.rev.get(i, 0) == 0 and old["text"] != ln["text"]):
+                    self.conflicts += 1
                 continue
             self.lines[i] = dict(ln)
             self.rev.setdefault(i, 0)
@@ -104,6 +123,9 @@ class TranscriptStore:
                 self.lines[i]["text"] = e["text"]
                 self.lines[i]["text_marked"] = e.get("text_marked", e["text"])
                 self.lines[i]["low_confidence"] = False
+        if self.conflicts > before:
+            logging.getLogger("ai-service").warning("이미 받은 줄 번호로 다른 내용의 줄이 다시 와서 새 줄을 무시함 meeting=%s 이번=%s 누적=%s",
+                                                    self.meeting_id, self.conflicts - before, self.conflicts)
 
     def snapshot(self):
         return sorted(self.lines.values(), key=lambda l: (l["start_ms"], l["end_ms"], l["id"]))
@@ -210,12 +232,61 @@ SYSTEM_PROMPT = """너는 회의 전사에서 요약 항목을 뽑는 도구야.
 출력은 JSON만. 형식:
 {"summary": [{"text": "...", "topic": "...", "evidence": [[첫, 끝], [첫, 끝]]}]}"""
 
+# 문체·숫자 표기 v2: 해요체로 마침표까지 쓰고, 숫자·날짜·요일은 「」나 환산 없이 전사 표기 그대로 쓴다.
+# 값이 바뀌지 않았는지는 코드가 본다(validate_items 의 plain_numbers). 기존 SYSTEM_PROMPT 는 건드리지 않는다.
+PLAIN_RULE_3 = '3. 항목 text는 한두 문장의 자연스러운 해요체로 쓰고 마침표로 끝내. "~했어요", "~있었어요", "~예요"처럼 쓰고 "~함", "~임", "~나옴" 같은 명사형으로 끝내지 마. 모든 문장을 "~라는 말이 있었어요"로 끝내지 말고 말의 성격에 맞게 "~라고 했어요", "~을 제안했어요", "~이 걱정된다고 했어요", "~을 물었어요"처럼 섞어 써.'
+PLAIN_RULE_6 = '6. 숫자, 날짜, 요일, 시간, 금액, 수량은 전사에 나온 표기 그대로 자연스럽게 써. 「」로 묶거나 괄호로 환산해서 덧붙이지 마. 한글로 말한 숫자를 아라비아 숫자로 바꾸거나 값을 계산하지 마.'
+_PLAIN_RULES = {
+    3: PLAIN_RULE_3,
+    5: '5. 말을 그대로 인용할 때만 「」로 묶고 입력 원문과 똑같이 써(⟨ ⟩ 기호는 빼). 숫자, 날짜, 요일, 금액, 수량은 인용하지 마(규칙 6).',
+    6: PLAIN_RULE_6,
+    9: '9. 결정 사항과 할 일은 따로 뽑지 마. 논의 요약만 해. 항목은 시간 순서로 써. "~하기로 했어요", "~로 정했어요"처럼 결정으로 쓰지 말고, 제안이면 "~하자는 제안이 있었어요", 의견이면 "~라는 의견이 있었어요"로 써.',
+    13: '13. text에는 누가 아니라 "무슨 말이 나왔는지"를 담아. 이유, 수량, 날짜, 질문과 그 답이 나오면 같이 써. "~에 대해 이야기를 나눴어요", "~에 대해 논의했어요"처럼 주제만 적지 마. 한 항목은 1~2문장이야.',
+}
+
+
+def swap_numbered_rule(prompt, num, new):
+    pat = re.compile(r"(?m)^%d\. .*$" % num)
+    assert len(pat.findall(prompt)) == 1, f"규칙 {num}을 찾지 못함"
+    return pat.sub(lambda m: new, prompt)
+
+
+def plain_style_prompt(prompt, rules=None):
+    for n, t in {**_PLAIN_RULES, **(rules or {})}.items():
+        prompt = swap_numbered_rule(prompt, n, t)
+    return prompt
+
+
+SYSTEM_PROMPT_V2 = plain_style_prompt(SYSTEM_PROMPT)
+
+
+def ensure_period(text):
+    """항목 문장이 마침표 없이 끝나면 붙인다 (여러 항목을 이어 보여 줄 때 문장이 붙어 보이지 않게)."""
+    t = (text or "").rstrip()
+    return t if not t or t[-1] in ".?!…" else t + "."
+
+
+_PLAIN_NUM_RE = re.compile(r"(?<![0-9가-힣])\d[\d,\.]*(?:\s?[만억천])?(?:\s?(?:퍼센트|%|원|명|건|개월|단계|번째|주차|시간|분|초|개|번|주|달|년|월|일|시|배|곳|가지|장|줄|회|차|대))?|(?<![가-힣])[월화수목금토일]요일")
+
+
+def plain_number_issues(text, stream):
+    """「」 밖에 쓴 숫자·날짜·요일 표현이 근거 줄 원문(stream)에 그대로 있는지 본다. 없는 표현 목록을 돌려준다.
+    한글로 쓴 수사(세 단계 등)는 보지 않는다: 말투를 바꿔 쓴 것과 값이 바뀐 것을 코드로 가르기 어렵다."""
+    outside = re.sub(r"「.*?」", " ", text or "")
+    out = []
+    for m in _PLAIN_NUM_RE.finditer(outside):
+        tok = m.group(0).strip()
+        if tok and squash(tok) not in stream and tok not in out:
+            out.append(tok)
+    return out
+
 
 # --------------------------------------------------------------------------------------
 # 4. LLM 호출
 # --------------------------------------------------------------------------------------
 USAGE_HOOK = None    # 서버가 지정한다: fn(provider, model, task, input_tokens, output_tokens). 토큰 사용량 지표용
 OPERATION_HOOK = None  # 서버가 지정한다: fn(provider, model, task, duration_seconds, error_type)
+CACHE_HOOK = None      # 서버가 지정한다: fn(provider, model, task, cache_read_tokens, cache_write_tokens). 프롬프트 캐시 사용량 지표용. 알 수 없는 값은 None
 
 
 def usage_of(provider, r):
@@ -233,16 +304,39 @@ def usage_of(provider, r):
     return None, None
 
 
-def report_usage(provider, model, task, r):
-    if USAGE_HOOK is None:
-        return
-    tin, tout = usage_of(provider, r)
-    if tin is None and tout is None:
-        return
+def cache_usage_of(provider, r):
+    """모델 응답 객체에서 프롬프트 캐시 사용량 (캐시에서 읽은 입력 토큰, 캐시에 쓴 입력 토큰). 응답에 캐시 칸이 없으면 None.
+    각 값은 알 수 없으면 None. 캐시에서 읽은 입력은 일반 입력보다 싸고, 캐시에 쓴 입력은 일반 입력보다 비쌀 수 있다(공급자 가격표 확인 필요)."""
     try:
-        USAGE_HOOK(provider, model, task, tin or 0, tout or 0)
-    except Exception:
-        pass                                # 지표 오류가 요약을 막으면 안 된다
+        if provider == "openai":
+            d = getattr(r.usage, "prompt_tokens_details", None)
+            if d is None:
+                return None
+            return getattr(d, "cached_tokens", None) or 0, getattr(d, "cache_write_tokens", None)
+        if provider == "gemini":
+            return getattr(r.usage_metadata, "cached_content_token_count", None) or 0, None
+        if provider == "anthropic":
+            return getattr(r.usage, "cache_read_input_tokens", None) or 0, getattr(r.usage, "cache_creation_input_tokens", None)
+    except AttributeError:
+        pass
+    return None
+
+
+def report_usage(provider, model, task, r):
+    if USAGE_HOOK is not None:
+        tin, tout = usage_of(provider, r)
+        if tin is not None or tout is not None:
+            try:
+                USAGE_HOOK(provider, model, task, tin or 0, tout or 0)
+            except Exception:
+                pass                        # 지표 오류가 요약을 막으면 안 된다
+    if CACHE_HOOK is not None:
+        cache = cache_usage_of(provider, r)
+        if cache is not None:
+            try:
+                CACHE_HOOK(provider, model, task, cache[0], cache[1])
+            except Exception:
+                pass                        # 지표 오류가 요약을 막으면 안 된다
 
 
 def report_operation(provider, model, task, duration_seconds, error_type=None):
@@ -255,20 +349,27 @@ def report_operation(provider, model, task, duration_seconds, error_type=None):
 
 
 def _invoke_llm(provider, model, task, invoke):
-    """실제 SDK 호출을 실행하고 성공·실패 시간을 기록한다. 실패 예외는 호출자에게 그대로 전달한다."""
-    started = time.perf_counter()
+    """실제 SDK 호출을 실행하고 성공·실패 시간을 기록한다. 실패 예외는 호출자에게 그대로 전달한다.
+    전체 동시 수 상한(call_limit.py, LLM_MAX_CONCURRENT)이 있으면 자리가 날 때까지 기다린 뒤 부른다. 걸린 시간에는 기다린 시간을 넣지 않는다."""
     try:
-        response = invoke()
-    except Exception as exc:
-        report_operation(provider, model, task, time.perf_counter() - started, type(exc).__name__)
+        with CALL_LIMITER.slot(task):
+            started = time.perf_counter()
+            try:
+                response = invoke()
+            except Exception as exc:
+                report_operation(provider, model, task, time.perf_counter() - started, type(exc).__name__)
+                raise
+            elapsed = time.perf_counter() - started
+    except CallQueueTimeout as exc:
+        report_operation(provider, model, task, 0.0, type(exc).__name__)
         raise
-    report_operation(provider, model, task, time.perf_counter() - started)
+    report_operation(provider, model, task, elapsed)
     report_usage(provider, model, task, response)
     return response
 
 
-def call_llm(provider, model, system, user, mock_file=None, task=None):
-    """task: 작업 종류. 토큰 사용량과 호출 시간 지표의 ai.task 속성으로 쓴다. live_summary(회의 중 요약),
+def _call_once(provider, model, system, user, mock_file=None, task=None):
+    """모델을 한 번 부른다 (폴백 없음). task: 작업 종류. 토큰 사용량과 호출 시간 지표의 ai.task 속성으로 쓴다. live_summary(회의 중 요약),
     draft(끝난 회의 요약), agenda_classification(안건 분류)"""
     if provider == "mock":
         path = mock_file or os.path.join(HERE, "mock_llm_output.json")
@@ -298,12 +399,14 @@ def call_llm(provider, model, system, user, mock_file=None, task=None):
             return "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
     elif provider == "openai":
         from openai import OpenAI
-        client = OpenAI()   # OPENAI_API_KEY 환경변수
+        client = OpenAI(**_openai_client_options())   # OPENAI_API_KEY 환경변수
+
+        extra = _openai_reasoning_options(model, task)
 
         def invoke():
             return client.chat.completions.create(
                 model=model, response_format={"type": "json_object"},
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}])
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}], **extra)
 
         def response_text(r):
             return r.choices[0].message.content
@@ -312,6 +415,85 @@ def call_llm(provider, model, system, user, mock_file=None, task=None):
 
     response = _invoke_llm(provider, model, task, invoke)
     return response_text(response)
+
+
+def _openai_client_options():
+    """LLM_TIMEOUT_SEC(요청 제한 시간), LLM_MAX_RETRIES(SDK 자동 재시도 횟수)를 넣으면 쓴다. 안 넣으면 SDK 기본값.
+    폴백을 쓰면 기본 모델 실패를 빨리 알아야 하므로 둘 다 짧게 두는 것을 권한다."""
+    opts = {}
+    if os.environ.get("LLM_TIMEOUT_SEC"):
+        opts["timeout"] = float(os.environ["LLM_TIMEOUT_SEC"])
+    if os.environ.get("LLM_MAX_RETRIES"):
+        opts["max_retries"] = int(os.environ["LLM_MAX_RETRIES"])
+    return opts
+
+
+def _openai_reasoning_options(model, task):
+    """추론 강도. LLM_REASONING_EFFORT_<TASK 대문자>(작업별)가 있으면 그것을, 없으면 LLM_REASONING_EFFORT 를 쓴다.
+    둘 다 없으면 아무것도 넣지 않는다(모델 기본값). 폴백 모델에는 넣지 않는다(모델마다 받는 값이 다를 수 있다)."""
+    fb = os.environ.get("LLM_FALLBACK_MODEL")
+    if fb and model == fb and model != os.environ.get("LLM_MODEL"):
+        return {}
+    names = ([f"LLM_REASONING_EFFORT_{task.upper()}"] if task else []) + ["LLM_REASONING_EFFORT"]
+    for n in names:
+        v = (os.environ.get(n) or "").strip()
+        if v:
+            return {"reasoning_effort": v}
+    return {}
+
+
+log = logging.getLogger("ai-service")
+FALLBACK_COOLDOWN_SEC = 60
+FALLBACK_ENABLED = False      # 서버(server/main.py)만 True 로 켠다. 평가·CLI 스크립트는 .env 에 폴백 설정이 있어도 폴백하지 않는다
+_primary_down_until = {}      # (provider, model) -> 이 시각(time.monotonic)까지는 기본 모델을 건너뛰고 폴백만 부른다
+
+
+def fallback_target(provider, model):
+    """서버 설정의 기본 모델(LLM_PROVIDER, LLM_MODEL)로 부를 때만 폴백 (provider, model) 을 돌려준다.
+    서버가 켜지 않았거나(평가·CLI), LLM_FALLBACK_MODEL 이 없거나, 모델을 직접 지정한 호출이면 None (폴백하지 않는다).
+    LLM_FALLBACK_PROVIDER 를 넣지 않으면 기본 모델과 같은 공급자를 쓴다."""
+    fb_model = (os.environ.get("LLM_FALLBACK_MODEL") or "").strip()
+    if not FALLBACK_ENABLED or not fb_model or provider in ("mock", "echo"):
+        return None
+    if provider != os.environ.get("LLM_PROVIDER") or model != (os.environ.get("LLM_MODEL") or None):
+        return None
+    fb = ((os.environ.get("LLM_FALLBACK_PROVIDER") or "").strip() or provider, fb_model)
+    return None if fb == (provider, model) else fb
+
+
+def _fallback_cooldown_sec():
+    """LLM_FALLBACK_COOLDOWN_SEC 를 읽는다. 숫자가 아니거나 음수·무한대면 기본값을 쓴다 (설정 실수가 폴백 전환을 막지 않게)."""
+    try:
+        v = float(os.environ.get("LLM_FALLBACK_COOLDOWN_SEC") or FALLBACK_COOLDOWN_SEC)
+    except ValueError:
+        return float(FALLBACK_COOLDOWN_SEC)
+    return v if 0 <= v < float("inf") else float(FALLBACK_COOLDOWN_SEC)
+
+
+@masked_call
+def call_llm(provider, model, system, user, mock_file=None, task=None):
+    """모델을 부른다. LLM_FALLBACK_MODEL 이 설정돼 있고 기본 모델 호출이 예외로 실패하면 폴백 모델로 한 번 더 부른다.
+    기본 모델이 실패하면 LLM_FALLBACK_COOLDOWN_SEC(기본 60초) 동안은 기본 모델을 건너뛰고 폴백만 부른다
+    (장애 중에 호출마다 제한 시간을 기다리지 않도록). 이후 한 번 다시 기본 모델을 시험한다.
+    검증 실패(근거 번호 오류 등)는 호출 성공이므로 폴백하지 않는다. 로그에는 내용 없이 작업·모델·예외 이름만 남긴다.
+    외부로 나가는 user 글의 개인정보는 @masked_call 이 가리고(shared/masking.py), 돌아온 글에서 되돌린다. 폴백 모델도 같은 가린 글을 받는다.
+    가리다 오류가 나면 모델을 부르지 않고 그대로 던진다(원문을 보내지 않는다). system 은 고정 문구라 가리지 않는다."""
+    fb = fallback_target(provider, model)
+    if fb is None:
+        return _call_once(provider, model, system, user, mock_file, task)
+    if time.monotonic() < _primary_down_until.get((provider, model), 0):
+        return _call_once(fb[0], fb[1], system, user, mock_file, task)
+    try:
+        return _call_once(provider, model, system, user, mock_file, task)
+    except CallQueueTimeout:
+        raise                                            # 자리가 안 난 것이지 기본 모델이 실패한 것이 아니다. 폴백으로 넘기지 않는다
+    except Exception as exc:
+        cooldown = _fallback_cooldown_sec()
+        _primary_down_until[(provider, model)] = time.monotonic() + cooldown
+        log.warning("기본 모델 호출 실패, 폴백 모델로 전환: task=%s primary=%s/%s fallback=%s/%s error=%s cooldown_sec=%s",
+                    task, provider, model, fb[0], fb[1], type(exc).__name__, cooldown)
+        return _call_once(fb[0], fb[1], system, user, mock_file, task)
+
 
 def parse_llm_json(raw):
     s = raw.strip()
@@ -375,6 +557,7 @@ def unsupported_words(text, source_stream):
 
 
 LATIN_OK = {"ai", "stt", "ok", "jira", "git"}
+HAEYO_END = re.compile(r"(어요|아요|여요|해요|돼요|예요|에요|네요|군요|래요|데요|까요|세요|죠)$")   # 해요체 활용형(했어요, 있었어요, 나왔어요 ...)은 명사 후보가 아니다
 
 
 def unknown_terms(text, full_stream):
@@ -395,7 +578,7 @@ def unknown_terms(text, full_stream):
                     break
             if cand is None:
                 cand = tok
-            if cand[-1] in VERBISH or cand[-1] in "음임함됨짐옴듯" or len(cand) < 2:
+            if cand[-1] in VERBISH or cand[-1] in "음임함됨짐옴듯" or len(cand) < 2 or HAEYO_END.search(cand):
                 continue
             if any(cand.startswith(w) or w.startswith(cand) for w in COMMON_WORDS):
                 continue
@@ -439,7 +622,7 @@ def verify_items(provider, model, results, kept, mock_file=None):
     return issues, raw
 
 
-def validate_items(items, kept):
+def validate_items(items, kept, plain_numbers=False):
     """반환: [(item, errors, warnings, spans)]"""
     n = len(kept)
     full_stream, _fm = build_char_stream(kept)
@@ -485,18 +668,21 @@ def validate_items(items, kept):
                 warns.append("전사 전체에도 없는 단어 후보(강한 의심, 원문에서 직접 확인): " + ", ".join(gone))
             # 숫자 검사: 4자리 이상 숫자는 한글 인용에서 계산한 값과 같아야 함
             outside = re.sub(r"「.*?」", "", text)
-            for m in re.findall(r"\d[\d,]{2,}\d", outside):
+            for m in ([] if plain_numbers else re.findall(r"\d[\d,]{2,}\d", outside)):      # plain_numbers: 숫자를 「」로 인용하지 않는 문체라 이 검사 대신 아래 검사를 쓴다
                 val = int(m.replace(",", ""))
                 if val < 1000:
                     continue
                 if not any(kor_to_int(q) == val for q in quotes):
                     errs.append(f"숫자 {m}에 해당하는 한글 인용이 없음(원문 한글 표기를 「」로 인용해야 함)")
+            if plain_numbers:
+                for tok in plain_number_issues(text, stream):
+                    errs.append(f"숫자·날짜·요일 표현이 근거 줄에 그대로 없음: {tok} (전사에 나온 표기 그대로 써야 함)")
         results.append((it, errs, warns, spans))
     return results
 
 
-GENERIC_END = re.compile(r"(에 대해|에 관해|관련해?)[^.]*?(이야기를 나눔|이야기함|논의함|언급함|대화를 나눔)$")
-DECISION_END = re.compile(r"(하기로 함|하기로 했음|하기로 정함|로 정함|로 결정함|결정함)$")
+GENERIC_END = re.compile(r"(에 대해|에 관해|관련해?)[^.]*?(이야기를 나눔|이야기함|논의함|언급함|대화를 나눔|이야기를 나눴어요|이야기했어요|논의했어요|언급했어요|대화를 나눴어요)$")
+DECISION_END = re.compile(r"(하기로 함|하기로 했음|하기로 정함|로 정함|로 결정함|결정함|하기로 했어요|하기로 정했어요|로 정했어요|로 결정했어요|결정했어요|결정됐어요)$")
 MAX_ITEM_LINES = 45     # 한 항목이 묶을 수 있는 근거 줄 수 합계 (잡담도 한 항목으로 뭉치지 않게)
 MAX_SPAN_LINES = 30     # 근거 구간 하나의 최대 줄 수
 MAX_GAP_LINES = 8       # 어느 항목에도 안 들어간 연속 줄이 이만큼 이상이면 경고
@@ -724,6 +910,191 @@ def run(args):
     return summary, snapshot, input_text
 
 
+def _selftest_reasoning_options():
+    """추론 강도: 안 정하면 비어 있음, 작업별 값이 공통 값보다 우선, 폴백 모델에는 안 넣음"""
+    keys = ("LLM_REASONING_EFFORT", "LLM_REASONING_EFFORT_AGENDA_STATUS", "LLM_MODEL", "LLM_FALLBACK_MODEL")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            os.environ.pop(k, None)
+        assert _openai_reasoning_options("m", "agenda_status") == {}
+        os.environ["LLM_REASONING_EFFORT"] = " low "
+        assert _openai_reasoning_options("m", "agenda_status") == {"reasoning_effort": "low"}
+        assert _openai_reasoning_options("m", None) == {"reasoning_effort": "low"}
+        os.environ["LLM_REASONING_EFFORT_AGENDA_STATUS"] = "none"
+        assert _openai_reasoning_options("m", "agenda_status") == {"reasoning_effort": "none"}
+        assert _openai_reasoning_options("m", "agenda_summary") == {"reasoning_effort": "low"}
+        os.environ["LLM_REASONING_EFFORT_AGENDA_STATUS"] = "  "
+        assert _openai_reasoning_options("m", "agenda_status") == {"reasoning_effort": "low"}
+        os.environ.update({"LLM_MODEL": "main", "LLM_FALLBACK_MODEL": "fb"})
+        assert _openai_reasoning_options("fb", "agenda_summary") == {}
+        assert _openai_reasoning_options("main", "agenda_summary") == {"reasoning_effort": "low"}
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _selftest_fallback():
+    """기본 모델 실패 -> 폴백, 쿨다운 동안 기본 모델 건너뜀, 평가처럼 모델을 직접 지정하면 폴백 안 함"""
+    global _call_once, FALLBACK_ENABLED
+    real_enabled = FALLBACK_ENABLED
+    real, saved = _call_once, {k: os.environ.get(k) for k in
+                               ("LLM_PROVIDER", "LLM_MODEL", "LLM_FALLBACK_MODEL", "LLM_FALLBACK_PROVIDER", "LLM_FALLBACK_COOLDOWN_SEC")}
+    calls = []
+
+    def fake(provider, model, system, user, mock_file=None, task=None):
+        calls.append((provider, model))
+        if model in ("primary", "gpt-other") and fake.primary_down:
+            raise ConnectionError("down")
+        return f"ok:{model}"
+    fake.primary_down = True
+    _call_once = fake
+    try:
+        for k in saved:
+            os.environ.pop(k, None)
+        os.environ.update({"LLM_PROVIDER": "openai", "LLM_MODEL": "primary"})
+        # 폴백을 안 정했으면 예외 그대로
+        try:
+            call_llm("openai", "primary", "s", "u")
+            raise SystemExit("폴백이 없는데 성공")
+        except ConnectionError:
+            pass
+        os.environ["LLM_FALLBACK_MODEL"] = "fallback"
+        try:                                    # 서버가 켜지 않았으면(평가·CLI) 설정이 있어도 폴백하지 않는다
+            call_llm("openai", "primary", "s", "u")
+            raise SystemExit("서버가 켜지 않았는데 폴백함")
+        except ConnectionError:
+            assert fallback_target("openai", "primary") is None
+        FALLBACK_ENABLED = True
+        calls.clear(); _primary_down_until.clear()
+        assert call_llm("openai", "primary", "s", "u", task="t") == "ok:fallback"
+        assert calls == [("openai", "primary"), ("openai", "fallback")], calls
+        calls.clear()
+        assert call_llm("openai", "primary", "s", "u") == "ok:fallback"        # 쿨다운 중: 기본 모델을 건너뜀
+        assert calls == [("openai", "fallback")], calls
+        calls.clear(); fake.primary_down = False; _primary_down_until.clear()  # 쿨다운이 끝남 -> 기본 모델을 다시 시험
+        assert call_llm("openai", "primary", "s", "u") == "ok:primary" and calls == [("openai", "primary")], calls
+        # 평가 스크립트처럼 설정과 다른 모델을 직접 지정하면 폴백하지 않는다
+        fake.primary_down = True; calls.clear()
+        try:
+            call_llm("openai", "gpt-other", "s", "u")
+            raise SystemExit("직접 지정한 모델인데 폴백함")
+        except ConnectionError:
+            assert calls == [("openai", "gpt-other")], calls
+        _primary_down_until.clear()
+        fake.primary_down = False
+        # 폴백도 실패하면 예외가 나간다 (연속 실패 3번 규칙이 받는다)
+        def both_down(provider, model, *a, **k):
+            raise TimeoutError(model)
+        _call_once = both_down
+        try:
+            call_llm("openai", "primary", "s", "u")
+            raise SystemExit("둘 다 실패인데 성공")
+        except TimeoutError as e:
+            assert str(e) == "fallback"
+        # 쿨다운 환경변수가 숫자가 아니거나 음수여도 폴백은 돌아야 한다 (설정 실수로 장애 대응이 막히면 안 됨)
+        _call_once = fake
+        for bad in ("abc", "-5", "nan", "inf"):
+            fake.primary_down = True; calls.clear(); _primary_down_until.clear()
+            os.environ["LLM_FALLBACK_COOLDOWN_SEC"] = bad
+            assert call_llm("openai", "primary", "s", "u") == "ok:fallback", bad
+            assert calls == [("openai", "primary"), ("openai", "fallback")], (bad, calls)
+            assert 0 <= _primary_down_until[("openai", "primary")] - time.monotonic() <= FALLBACK_COOLDOWN_SEC + 1, bad
+        os.environ.pop("LLM_FALLBACK_COOLDOWN_SEC", None)
+        _primary_down_until.clear(); fake.primary_down = False
+        _call_once = both_down
+        # 같은 모델이면 폴백이 아니다 / echo, mock 은 대상 아님
+        assert fallback_target("openai", "primary") == ("openai", "fallback")
+        os.environ["LLM_FALLBACK_MODEL"] = "primary"
+        assert fallback_target("openai", "primary") is None
+        os.environ["LLM_FALLBACK_MODEL"] = "fallback"
+        assert fallback_target("mock", "primary") is None
+        os.environ["LLM_FALLBACK_PROVIDER"] = "gemini"
+        assert fallback_target("openai", "primary") == ("gemini", "fallback")
+    finally:
+        _call_once = real
+        FALLBACK_ENABLED = real_enabled
+        _primary_down_until.clear()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _selftest_masking():
+    """모델로 나가는 user 글의 개인정보를 가리고, 돌아온 글에서 되돌린다. 폴백 모델도 가린 글만 받는다. 가리다 실패하면 부르지 않는다."""
+    global _call_once, FALLBACK_ENABLED
+    from shared import masking
+    real_enabled, real, real_mask = FALLBACK_ENABLED, _call_once, masking.mask
+    saved = {k: os.environ.get(k) for k in ("LLM_PROVIDER", "LLM_MODEL", "LLM_FALLBACK_MODEL", "LLM_FALLBACK_PROVIDER")}
+    seen = []
+
+    def fake(provider, model, system, user, mock_file=None, task=None):
+        seen.append({"model": model, "system": system, "user": user, "task": task, "mock_file": mock_file})
+        if model == "primary" and fake.primary_down:
+            raise ConnectionError("down")
+        return user                              # 받은 글을 그대로 돌려줘 되돌리기를 본다
+    fake.primary_down = False
+    _call_once = fake
+    try:
+        for k in saved:
+            os.environ.pop(k, None)
+        sysmsg = "시스템 규칙 010-0000-0000 이 글은 가리지 않는다"
+        user = "[1] 00:01 제 번호는 010-1234-5678이고 메일은 kim@example.com 이에요\n[2] 00:09 다음 주에 보자"
+        # 1) 나가는 글에는 원래 값이 없고, 돌아온 글은 원래대로다. system 과 task 는 그대로 넘어간다
+        out = call_llm("openai", "m", sysmsg, user, task="agenda_summary")
+        assert out == user, out
+        assert len(seen) == 1
+        sent = seen[0]
+        assert "010-1234-5678" not in sent["user"] and "kim@example.com" not in sent["user"], "원본이 나갔다"
+        assert "<PHONE_1>" in sent["user"] and "<EMAIL_1>" in sent["user"], sent["user"]
+        assert sent["system"] == sysmsg and sent["task"] == "agenda_summary", sent
+        # 2) 개인정보가 없는 글, 줄 머리 시간, STT 불확실 표시는 그대로 나간다
+        seen.clear()
+        plain = "[3] 03:21 ⟨다음⟩ 주 회의는 2026-11-05 에 한다\n[4] 03:30 예산은 1,500,000원이다"
+        assert call_llm("openai", "m", "s", plain) == plain and seen[0]["user"] == plain
+        # 3) mock 공급자와 mock_file 도 같은 길로 지난다
+        seen.clear()
+        call_llm("mock", "m", "s", user, mock_file="x.json")
+        assert "010-1234-5678" not in seen[0]["user"] and seen[0]["mock_file"] == "x.json"
+        # 4) 폴백 모델도 가린 글만 받는다
+        for k, v in {"LLM_PROVIDER": "openai", "LLM_MODEL": "primary", "LLM_FALLBACK_MODEL": "fallback"}.items():
+            os.environ[k] = v
+        FALLBACK_ENABLED = True
+        fake.primary_down = True
+        seen.clear(); _primary_down_until.clear()
+        assert call_llm("openai", "primary", "s", user) == user
+        assert [c["model"] for c in seen] == ["primary", "fallback"], seen
+        assert all("010-1234-5678" not in c["user"] and "<PHONE_1>" in c["user"] for c in seen), seen
+        # 5) 가리다 실패하면 모델을 부르지 않고 오류를 그대로 던진다 (원문을 보내지 않는다)
+        FALLBACK_ENABLED = False
+        fake.primary_down = False
+        seen.clear()
+
+        def broken(text):
+            raise RuntimeError("mask boom")
+        masking.mask = broken
+        try:
+            call_llm("openai", "m", "s", user)
+            raise SystemExit("가리기가 실패했는데 모델을 불렀다")
+        except RuntimeError:
+            pass
+        assert seen == [], "가리기 실패 때 원문이 나갔다"
+    finally:
+        masking.mask = real_mask
+        _call_once, FALLBACK_ENABLED = real, real_enabled
+        _primary_down_until.clear()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def selftest():
     # 1) 전송 규격: rev가 큰 것만 반영, deleted는 제거, 늦게 온 recovered는 제자리에 정렬
     st = TranscriptStore("t")
@@ -737,6 +1108,20 @@ def selftest():
                                            {"id": 12, "rev": 1, "text": "옛날", "text_marked": "옛날"}]})
     l12 = [l for l in st.snapshot() if l["id"] == 12][0]
     assert l12["text"] == "고침" and l12["low_confidence"] is False
+    # 1b) 같은 줄 번호가 다시 오면 이미 받은 줄을 지킨다. 같은 내용(재전송)이나 사람이 고친 줄은 조용히, 내용이 다르면 세어 둔다
+    assert st.conflicts == 0
+    st.apply_batch({"lines": [{"id": 12, "start_ms": 10600, "end_ms": 19400, "type": "final", "kind": None, "low_confidence": True,
+                               "text": "a", "text_marked": "⟨a⟩"}], "edits": []})
+    assert st.conflicts == 0 and [l for l in st.snapshot() if l["id"] == 12][0]["text"] == "고침", "같은 내용 재전송은 조용히, 사람이 고친 글은 그대로"
+    st.apply_batch({"lines": [{"id": 12, "start_ms": 90000, "end_ms": 91000, "type": "final", "kind": None, "low_confidence": False,
+                               "text": "다른 말", "text_marked": "다른 말"}], "edits": []})
+    l12 = [l for l in st.snapshot() if l["id"] == 12][0]
+    assert st.conflicts == 1 and l12["text"] == "고침" and l12["start_ms"] == 10600, "번호를 다시 쓴 새 줄은 버리고 세어 둔다"
+    st2 = TranscriptStore("t2")
+    ln1 = {"id": 1, "start_ms": 0, "end_ms": 1000, "type": "final", "kind": None, "low_confidence": False, "text": "처음 말", "text_marked": "처음 말"}
+    st2.apply_batch({"lines": [ln1], "edits": []})
+    st2.apply_batch({"lines": [dict(ln1, text="바뀐 말")], "edits": []})
+    assert st2.conflicts == 1 and st2.snapshot()[0]["text"] == "처음 말", "고친 적 없는 줄은 글이 달라도 새 줄을 버린다"
     st.apply_batch({"lines": [], "edits": [{"id": 13, "rev": 1, "deleted": True}]})
     assert [l["id"] for l in st.snapshot()] == [12]
     # 1-2) 줄보다 수정이 먼저 오면 보관했다가, 줄이 올 때 적용 (높은 rev만)
@@ -786,7 +1171,36 @@ def selftest():
     finally:
         USAGE_HOOK = None
     assert got == [("openai", "m", "live_summary", 9, 4)], got
-    print("자체 시험 통과 (전송 규격 처리, 한글 숫자 변환, 검증기, 토큰 사용량)")
+    _selftest_reasoning_options()
+    # 해요체 활용형은 "전사에 없는 단어"로 잡지 않는다 (v2·v8 해요체 요약에서 경고가 부풀던 문제). 진짜 낯선 명사는 그대로 잡는다
+    for w in ("했어요", "있었어요", "나왔어요", "물었어요", "덧붙였어요", "이어졌어요", "그렇죠", "맞아요", "필요해요"):
+        assert unknown_terms(f"그 일을 {w}.", "전혀다른전사") == [], w
+    assert unknown_terms("그 일은 컨플루언스에서 했어요.", "전혀다른전사") == ["컨플루언스"], unknown_terms("그 일은 컨플루언스에서 했어요.", "전혀다른전사")
+    _selftest_fallback()
+    _selftest_masking()
+    # 숫자·날짜·요일을 「」 없이 전사 표기 그대로 쓰는 문체(plain_numbers): 값이 바뀐 것만 잡는다
+    pk = [{"start_ms": 0, "end_ms": 1000, "text": "가입 전환율이 18퍼센트까지 떨어졌고 한 달 6만 원 정도예요 목요일에 시작해요",
+           "text_marked": "가입 전환율이 18퍼센트까지 떨어졌고 한 달 6만 원 정도예요 목요일에 시작해요"}]
+    def plain_errs(t, plain=True):
+        return validate_items([{"text": t, "topic": None, "evidence": [[1, 1]]}], pk, plain_numbers=plain)[0][1]
+    assert not plain_errs("가입 전환율이 18퍼센트까지 떨어졌어요. 한 달 6만 원 정도이고 목요일에 시작해요."), "전사 표기 그대로면 통과"
+    assert any("20퍼센트" in e for e in plain_errs("가입 전환율이 20퍼센트까지 떨어졌어요.")), "숫자가 바뀌면 탈락"
+    assert any("금요일" in e for e in plain_errs("금요일에 시작해요.")), "요일이 바뀌면 탈락"
+    assert any("250,000원" in e for e in plain_errs("비용은 250,000원이에요.")), "근거에 없는 환산 값은 탈락"
+    assert not plain_errs("전환율이 20퍼센트라는 「18퍼센트」", plain=False), "기본(plain_numbers 끔)은 작은 숫자를 따지지 않는다(기존 동작)"
+    assert plain_number_issues("「18퍼센트」를 말했어요", "가입18퍼센트") == [], "「」 안은 기존 인용 검사가 본다"
+    assert ensure_period("끝났어요") == "끝났어요." and ensure_period("끝났어요.") == "끝났어요." and ensure_period("질문이에요?") == "질문이에요?" and ensure_period("") == ""
+    assert "해요체" in SYSTEM_PROMPT_V2 and "마침표" in SYSTEM_PROMPT_V2 and "환산해서 덧붙이지 마" in SYSTEM_PROMPT_V2
+    assert "(250,000원으로 읽힘)" not in SYSTEM_PROMPT_V2 and "(250,000원으로 읽힘)" in SYSTEM_PROMPT and "나옴" in SYSTEM_PROMPT, "기존 SYSTEM_PROMPT 는 그대로"
+    assert SYSTEM_PROMPT_V2.count("\n3. ") == 1 and SYSTEM_PROMPT_V2.count("\n6. ") == 1 and SYSTEM_PROMPT_V2.count("\n14. ") == 1
+    # 해요체로 쓴 "주제만 적은 문장"과 "결정처럼 쓴 문장"도 명사형과 똑같이 걸러야 한다 (v7 은 해요체라 예전 검사가 비어 있었다)
+    for t in ("배포 일정에 대해 논의했어요", "예산 관련해서 이야기를 나눴어요", "발표 자료에 관해 이야기했어요"):
+        assert GENERIC_END.search(t), t
+    for t in ("배포는 다음 주로 하기로 했어요", "장소는 강남으로 정했어요", "일정을 목요일로 결정했어요", "예산이 확정돼 결정됐어요"):
+        assert DECISION_END.search(t), t
+    for t in ("배포를 다음 주로 미루자는 의견이 있었어요", "비용이 걱정된다고 했어요", "금요일까지 가능한지 물었어요"):
+        assert not GENERIC_END.search(t) and not DECISION_END.search(t), t
+    print("자체 시험 통과 (전송 규격 처리, 한글 숫자 변환, 검증기, 토큰 사용량, 폴백 모델, 해요체 끝 검사)")
 
 
 def load_dotenv(path):

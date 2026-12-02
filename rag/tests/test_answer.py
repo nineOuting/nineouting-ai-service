@@ -9,7 +9,7 @@ from _helpers import OTHER_WS, WS, doc, put
 from rag import answer as answer_mod
 from rag.answer import (NO_ANSWER, Answerer, Prompt, PromptError, answer, answer_prompt, build_prompt, load_prompt,
                         parse_refs, prompt_versions)
-from rag.llm import FakeLLM, LLMConfigError, LLMError, LLMTimeout, Reply, make_llm
+from shared.llm import FakeLLM, FallbackLLM, LLMConfigError, LLMError, LLMTimeout, Reply, make_llm
 from rag.search import Hit
 
 QUERY = "1분기 예산은 얼마로 하기로 했어?"
@@ -53,8 +53,8 @@ def two_hits(monkeypatch):
     return hits
 
 
-def run(llm, doc_ids=(101, 102), connection=None):
-    return answer(connection or NoConnection(), None, llm, WS, list(doc_ids), QUERY, 5, 3.0, request_id="req-1")
+def run(llm, docs=(("minutes", 101), ("minutes", 102)), connection=None):
+    return answer(connection or NoConnection(), None, llm, WS, list(docs), QUERY, 5, 3.0, request_id="req-1")
 
 
 # ---- 근거 번호 읽기·프롬프트 ----
@@ -68,6 +68,17 @@ def run(llm, doc_ids=(101, 102), connection=None):
 ])
 def test_근거_번호_읽기(text, refs):
     assert parse_refs(text) == refs
+
+
+@pytest.mark.parametrize("text, judged", [
+    (" NO_ANSWER\n", ("no_result", [], "no_answer")),
+    ("자료에 없습니다.", ("no_result", [], "no_refs")),
+    ("가 [2]. 나 [3].", ("failed", [2, 3], "bad_refs")),
+    ("가 [2][1].", ("answered", [2, 1], "")),
+    (None, ("no_result", [], "no_refs")),
+])
+def test_답_판정(text, judged):
+    assert answer_mod.judge_reply(text, 2) == judged
 
 
 def test_프롬프트에_번호와_구분과_지시_규칙이_들어감():
@@ -84,7 +95,7 @@ def test_프롬프트에_번호와_구분과_지시_규칙이_들어감():
 
 def test_볼_문서가_없으면_DB도_LLM도_부르지_않고_no_result():
     llm, conn = ScriptLLM("x [1]"), NoConnection()
-    assert run(llm, doc_ids=[], connection=conn) == {"status": "no_result", "answer": None, "citations": [],
+    assert run(llm, docs=[], connection=conn) == {"status": "no_result", "answer": None, "citations": [],
                                                      "errorCode": None}
     assert conn.opened == 0 and llm.calls == []
 
@@ -136,6 +147,42 @@ def test_LLM_오류는_llm_failed(two_hits):
     assert run(ScriptLLM(error=RuntimeError("감싸지 못한 예외")))["errorCode"] == "llm_failed"
 
 
+# ---- 폴백 모델 (shared/llm.py FallbackLLM) ----
+
+class NamedLLM(ScriptLLM):
+    def __init__(self, model, reply=None, error=None):
+        super().__init__(reply, error)
+        self.model = model
+
+
+def test_기본_모델이_실패하면_폴백이_답하고_로그에_실제_모델이_남음(two_hits, caplog):
+    caplog.set_level(logging.INFO, logger="rag")
+    spare = NamedLLM("spare", "답 [2].")
+    r = run(FallbackLLM(NamedLLM("main", error=LLMTimeout("APITimeoutError")), spare))
+    assert r["status"] == "answered" and [c["ref"] for c in r["citations"]] == [2]
+    assert len(spare.calls) == 1
+    assert "llm=script/main" in caplog.text and "answered_by=script/spare fallback=1" in caplog.text
+
+
+def test_기본_모델이_답하면_로그에_기본_모델이_남음(two_hits, caplog):
+    caplog.set_level(logging.INFO, logger="rag")
+    spare = NamedLLM("spare", "답 [2].")
+    assert run(FallbackLLM(NamedLLM("main", "답 [1]."), spare))["status"] == "answered"
+    assert spare.calls == [] and "answered_by=script/main" in caplog.text and "fallback=1" not in caplog.text
+
+
+@pytest.mark.parametrize("reply, status", [("답 [9].", "failed"), (NO_ANSWER, "no_result"), ("번호 없는 답.", "no_result")])
+def test_답을_받은_뒤의_판정에는_폴백하지_않음(two_hits, reply, status):
+    spare = NamedLLM("spare", "답 [1].")
+    assert run(FallbackLLM(NamedLLM("main", reply), spare))["status"] == status
+    assert spare.calls == []
+
+
+def test_둘_다_실패하면_폴백의_오류_코드(two_hits):
+    llm = FallbackLLM(NamedLLM("main", error=LLMError("RateLimitError")), NamedLLM("spare", error=LLMTimeout()))
+    assert run(llm)["errorCode"] == "llm_timeout"
+
+
 def test_가짜_LLM은_시험용_표시를_붙이고_찾은_조각을_모두_근거로(two_hits):
     r = run(FakeLLM())
     assert r["status"] == "answered" and r["answer"].startswith(FakeLLM.MARK)
@@ -162,7 +209,7 @@ def test_로그에_질문과_답과_조각_글이_없음(two_hits, caplog):
 # ---- LLM 설정 ----
 
 def test_LLM_설정_기본값은_가짜_30초():
-    llm, timeout_s = make_llm({})
+    llm, timeout_s = make_llm({}, "RAG_LLM")
     assert llm.name == "fake" and timeout_s == 30.0
 
 
@@ -170,7 +217,27 @@ def test_LLM_설정_기본값은_가짜_30초():
                                  {"RAG_LLM_TIMEOUT_S": "0"}])
 def test_LLM_설정_오류(env):
     with pytest.raises(LLMConfigError):
-        make_llm(env)
+        make_llm(env, "RAG_LLM")
+
+
+class _Runtime:
+    embedder = None
+
+
+def test_서버는_폴백_설정이_있으면_붙임():
+    from rag.runtime import make_answerer
+    pytest.importorskip("openai")
+    env = {"OPENAI_API_KEY": "k" * 20, "RAG_LLM_FALLBACK_PROVIDER": "openai", "RAG_LLM_FALLBACK_MODEL": "spare"}
+    answerer = make_answerer(_Runtime(), env)
+    assert answerer.config_error is None and isinstance(answerer.llm, FallbackLLM)
+    assert answerer.llm.fallback.model == "spare"
+
+
+def test_서버는_폴백_설정이_틀리면_답변만_503():
+    from rag.runtime import make_answerer
+    answerer = make_answerer(_Runtime(), {"RAG_LLM_FALLBACK_MODEL": "spare"})
+    assert "RAG_LLM_FALLBACK_PROVIDER 와 함께" in answerer.config_error
+    assert answerer.not_ready_reason().startswith("답변 설정 오류")
 
 
 # ---- 지시문 파일 ----
@@ -261,7 +328,7 @@ def db(conn):
 
 def test_DB_답변은_볼_수_있는_문서의_원문과_위치를_돌려줌(conn, fake_embedder):
     put(conn, fake_embedder, doc(1), "1분기 예산은 3천만 원으로 하자는 제안이 나옴", "디자인 시안은 금요일에 검토")
-    r = answer(db(conn), fake_embedder, FakeLLM(), WS, [1], "1분기 예산은 3천만 원으로 하자는 제안이 나옴")
+    r = answer(db(conn), fake_embedder, FakeLLM(), WS, [("minutes", 1)], "1분기 예산은 3천만 원으로 하자는 제안이 나옴")
     assert r["status"] == "answered"
     c = r["citations"][0]
     assert c["docId"] == 1 and isinstance(c["docId"], int)
@@ -275,7 +342,7 @@ def test_DB_다른_워크스페이스와_목록에_없는_문서는_섞이지_�
     put(conn, fake_embedder, doc(3), "목록에 없는 문서 조각")
     llm = ScriptLLM("가 [1].")
     # 2번은 목록에 있지만 다른 워크스페이스, 3번은 같은 워크스페이스지만 목록에 없음
-    answer(db(conn), fake_embedder, llm, WS, [1, 2], "다른 워크스페이스 조각", top_k=20)
+    answer(db(conn), fake_embedder, llm, WS, [("minutes", 1), ("minutes", 2)], "다른 워크스페이스 조각", top_k=20)
     data = llm.calls[0][1].split("<질문>")[0]          # 질문 칸을 뺀 자료 칸
     assert "보이는 문서의 조각" in data
     assert "다른 워크스페이스 조각" not in data and "목록에 없는 문서 조각" not in data
@@ -284,7 +351,7 @@ def test_DB_다른_워크스페이스와_목록에_없는_문서는_섞이지_�
 
 def test_DB_조각이_없으면_LLM을_부르지_않음(conn, fake_embedder):
     llm = ScriptLLM("가 [1].")
-    assert answer(db(conn), fake_embedder, llm, WS, [999], "아무 질문")["status"] == "no_result"
+    assert answer(db(conn), fake_embedder, llm, WS, [("minutes", 999)], "아무 질문")["status"] == "no_result"
     assert llm.calls == []
 
 
@@ -301,7 +368,7 @@ URL = "/internal/rag/answer"
 
 
 def body(**over):
-    b = {"workspaceId": WS, "docIds": [1], "query": QUERY}
+    b = {"workspaceId": WS, "docs": [{"sourceType": "minutes", "docId": 1}], "query": QUERY}
     b.update(over)
     return b
 
@@ -313,8 +380,12 @@ def app_with(answerer, pool=None):
 
 
 @pytest.mark.parametrize("over, word", [
-    ({"workspaceId": "10"}, "workspaceId"), ({"docIds": "1"}, "docIds"), ({"docIds": ["1"]}, "docIds"),
-    ({"docIds": [0]}, "docIds"), ({"docIds": [True]}, "docIds"), ({"docIds": list(range(1, 1002))}, "1000"),
+    ({"workspaceId": "10"}, "workspaceId"), ({"docs": "1"}, "docs"), ({"docs": [1]}, "sourceType"),
+    ({"docs": [{"sourceType": "meeting", "docId": 1}]}, "sourceType"),
+    ({"docs": [{"sourceType": "minutes", "docId": "1"}]}, "docId"), ({"docs": [{"sourceType": "minutes", "docId": 0}]}, "docId"),
+    ({"docs": [{"sourceType": "upload", "docId": True}]}, "docId"),
+    ({"docs": [{"sourceType": "minutes", "docId": i} for i in range(1, 1002)]}, "1000"),
+    ({"docs": None, "docIds": [1]}, "docIds 는 더 받지 않음"),
     ({"query": "  "}, "query"), ({"query": "가" * 2001}, "2000"), ({"topK": 0}, "topK"), ({"topK": 21}, "topK"),
     ({"topK": "5"}, "topK"),
 ])
@@ -323,9 +394,9 @@ def test_API_입력이_틀리면_400(over, word):
     assert r.status_code == 400 and r.json()["error"] == "INVALID_INPUT" and word in r.json()["detail"]
 
 
-def test_API_history는_무시하고_빈_docIds는_DB를_열지_않고_no_result():
+def test_API_history는_무시하고_빈_docs는_DB를_열지_않고_no_result():
     pool = type("Pool", (), {"connection": NoConnection()})()
-    r = app_with(Answerer(lambda: object(), FakeLLM()), pool).post(URL, json=body(docIds=[], history=[{"q": "이전"}]))
+    r = app_with(Answerer(lambda: object(), FakeLLM()), pool).post(URL, json=body(docs=[], history=[{"q": "이전"}]))
     assert r.status_code == 200 and r.json()["status"] == "no_result"
     assert pool.connection.opened == 0
 

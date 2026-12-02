@@ -1,0 +1,34 @@
+{
+  "meetingId": 1234,
+  "version": 1792455712004,
+  "final": false,
+  "terms": [
+    {
+      "id": "t-8cb45d027f27",
+      "term": "리텐션",
+      "name": "리텐션 (Retention)",
+      "aliases": ["retention"],
+      "text": "한 번 쓴 사용자가 다시 돌아와 계속 쓰는 비율이에요.",
+      "origin": "GLOSSARY",
+      "firstSeq": 214
+    },
+    {
+      "id": "t-c508f71d1916",
+      "term": "코호트",
+      "aliases": [],
+      "text": "비슷한 조건의 사용자 묶음이에요.",
+      "origin": "AI_EXPLAIN",
+      "firstSeq": 231
+    },
+    {
+      "id": "t-94dc3ea57721",
+      "term": "Terraform",
+      "aliases": ["테로폰"],
+      "heardAs": "테로폰",
+      "reading": "테라폼",
+      "text": "인프라를 코드로 정의해 만드는 도구예요.",
+      "origin": "AI_EXPLAIN",
+      "firstSeq": 240
+    }
+  ]
+}

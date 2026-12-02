@@ -1,6 +1,6 @@
 """답변: 검색 → LLM → 근거 번호 검사. 원본 명세: 노션 "RAG 인터페이스 명세"의 답변.
 
-  docIds 가 비었거나 찾은 조각이 없으면 LLM 을 부르지 않고 no_result
+  docs 가 비었거나 찾은 조각이 없으면 LLM 을 부르지 않고 no_result
   LLM 이 NO_ANSWER 를 내면 no_result
   답에 [n] 이 하나도 없으면 no_result. 근거 없는 글은 보여 주지 않는다 ("없다"는 말인지 지어낸 답인지 코드로 가릴 수 없다)
   넘긴 번호(1..k) 밖의 [n] 이 있으면 failed / llm_failed (근거를 지어냈을 수 있다)
@@ -19,7 +19,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, ContextManager
 
-from .llm import LLMError, LLMTimeout
+from shared.llm import LLMError, LLMTimeout
+from .dates import when_label
 from .search import search
 
 log = logging.getLogger("rag.answer")
@@ -91,11 +92,13 @@ _REF = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")       # [1], [1, 2]. [1][2] 는 �
 
 
 def build_prompt(query, hits) -> str:
-    """조각에 1번부터 번호를 붙인다. 자료·질문 칸을 닫는 꺾쇠를 글 안에서 바꿔, 칸 밖으로 새지 않게 한다."""
+    """조각에 1번부터 번호를 붙인다. 자료·질문 칸을 닫는 꺾쇠를 글 안에서 바꿔, 칸 밖으로 새지 않게 한다.
+    조각 머리는 "[n] (제목 · 날짜, 위치)". 날짜는 회의록이면 회의한 날, 첨부 자료면 올린 날이고 없으면 뺀다 (SCRUM-234)."""
     parts = ["<자료>"]
     for i, h in enumerate(hits, 1):
         label = (h.location or {}).get("label", "")
-        parts.append(f"[{i}] ({_quote(h.title)}, {_quote(label)})\n{_quote(h.content)}")
+        when = when_label(h.source_type, getattr(h, "meeting_started_at", None), getattr(h, "received_at", None))
+        parts.append(f"[{i}] ({_quote(h.title)}{' · ' + when if when else ''}, {_quote(label)})\n{_quote(h.content)}")
     parts += ["</자료>", f"<질문>\n{_quote(query)}\n</질문>"]
     return "\n\n".join(parts)
 
@@ -115,6 +118,21 @@ def parse_refs(text) -> list[int]:
     return seen
 
 
+def judge_reply(text, hit_count) -> tuple[str, list[int], str]:
+    """AI 답 글 → (상태, 근거 번호, 이유). 답변 API 와 평가 도구(eval_answer)가 같이 쓴다.
+    이유는 로그용: no_answer(NO_ANSWER), no_refs(번호 없음), bad_refs(넘긴 번호 밖), 답이 되면 빈 글."""
+    text = (text or "").strip()
+    if text == NO_ANSWER:
+        return "no_result", [], "no_answer"
+    refs = parse_refs(text)
+    if not refs:
+        # 실제 측정 (2026-10-30, gpt-5.6-luna): 답할 내용이 없는 질문에 NO_ANSWER 대신 "자료에 없습니다" 문장을 씀
+        return "no_result", [], "no_refs"
+    if any(not 1 <= n <= hit_count for n in refs):
+        return "failed", refs, "bad_refs"
+    return "answered", refs, ""
+
+
 def _ms(since):
     return round((time.monotonic() - since) * 1000)
 
@@ -123,19 +141,20 @@ def _result(status, answer=None, citations=None, error_code=None):
     return {"status": status, "answer": answer, "citations": citations or [], "errorCode": error_code}
 
 
-def answer(connection: Callable[[], ContextManager], embedder, llm, workspace_id: int, doc_ids: list[int],
+def answer(connection: Callable[[], ContextManager], embedder, llm, workspace_id: int, docs: list[tuple[str, int]],
            query: str, top_k: int = 5, timeout_s: float = 30.0, request_id=None, prompt: Prompt | None = None) -> dict:
-    """명세의 응답 dict 를 돌려준다. connection() 은 DB 연결을 여는 컨텍스트 (docIds 가 비면 열지 않는다).
+    """명세의 응답 dict 를 돌려준다. connection() 은 DB 연결을 여는 컨텍스트 (docs 가 비면 열지 않는다).
+    docs 는 (sourceType, docId) 짝 목록이다.
     prompt 를 주지 않으면 가장 큰 번호의 답변 지시문을 쓴다. DB 오류는 그대로 올린다 (API 가 503 으로 바꾼다)."""
     prompt = prompt or answer_prompt()
     t0 = time.monotonic()
-    tag = f"request_id={request_id} workspace={workspace_id} docs={len(doc_ids)}"
-    if not doc_ids:
+    tag = f"request_id={request_id} workspace={workspace_id} docs={len(docs)}"
+    if not docs:
         log.info("답변 no_result(볼 문서 없음) %s", tag)
         return _result("no_result")
 
     with connection() as conn:
-        hits = search(conn, embedder, workspace_id, doc_ids, query, top_k)
+        hits = search(conn, embedder, workspace_id, docs, query, top_k)
     search_ms = round((time.monotonic() - t0) * 1000)
     tag += f" hits={len(hits)} search_ms={search_ms}"
     if not hits:
@@ -154,18 +173,19 @@ def answer(connection: Callable[[], ContextManager], embedder, llm, workspace_id
         log.warning("답변 failed %s llm_ms=%d code=%s error=%s", tag, _ms(t1), LLM_FAILED, detail)
         return _result("failed", error_code=LLM_FAILED)
     tag += f" llm_ms={_ms(t1)} tokens_in={reply.input_tokens} tokens_out={reply.output_tokens}"
+    if reply.model:                                     # 폴백을 붙였을 때만 채워진다 (shared/llm.py FallbackLLM)
+        tag += f" answered_by={reply.model}" + (" fallback=1" if reply.fallback else "")
 
     text = (reply.text or "").strip()
-    if text == NO_ANSWER:
+    status, refs, why = judge_reply(text, len(hits))
+    if why == "no_answer":
         log.info("답변 no_result(근거로 답할 수 없음) %s", tag)
         return _result("no_result")
-    refs = parse_refs(text)
-    if not refs:
-        # 실제 측정 (2026-10-30, gpt-5.6-luna): 답할 내용이 없는 질문에 NO_ANSWER 대신 "자료에 없습니다" 문장을 씀
+    if why == "no_refs":
         log.info("답변 no_result(근거 번호 없음) %s", tag)
         return _result("no_result")
-    bad = [n for n in refs if not 1 <= n <= len(hits)]
-    if bad:
+    if why == "bad_refs":
+        bad = [n for n in refs if not 1 <= n <= len(hits)]
         log.warning("답변 failed(범위 밖 번호 %d개) %s code=%s", len(bad), tag, LLM_FAILED)
         return _result("failed", error_code=LLM_FAILED)
 
@@ -199,6 +219,6 @@ class Answerer:
             return "임베딩 모델을 아직 불러오지 않음"
         return None
 
-    def run(self, connection, workspace_id, doc_ids, query, top_k, request_id=None) -> dict:
-        return answer(connection, self.get_embedder(), self.llm, workspace_id, doc_ids, query, top_k,
+    def run(self, connection, workspace_id, docs, query, top_k, request_id=None) -> dict:
+        return answer(connection, self.get_embedder(), self.llm, workspace_id, docs, query, top_k,
                       self.timeout_s, request_id, self.prompt)

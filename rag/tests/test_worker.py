@@ -1,5 +1,6 @@
 """대기열·작업자 시험 (시험 DB 필요). 임베더와 백엔드는 가짜를 쓴다."""
 import copy
+import dataclasses
 import json
 import threading
 import time
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from _helpers import OTHER_WS, WS
-from rag.callback import CallbackNotAllowed, CallbackSender
+from shared.callback import CallbackNotAllowed, CallbackSender
 from rag.jobs import IngestRequest, claim, cleanup_finished, submit
 from rag.store import DocumentMeta, delete_document, delete_workspace, get_status, register
 from rag.worker import Worker
@@ -42,13 +43,13 @@ class HookEmbedder:
     def passage_tokens(self, text):
         return self.inner.passage_tokens(text)
 
-    def embed_passages(self, texts):
+    def embed_passages(self, texts, on_progress=None):
         if self.on_embed:
             self.on_embed()
         if self.fail_times > 0:
             self.fail_times -= 1
             raise RuntimeError("일시 실패 흉내")
-        return self.inner.embed_passages(texts)
+        return self.inner.embed_passages(texts, on_progress=on_progress)
 
 
 def request(doc_id=1, version="v1", ws=WS, source="minutes", minutes=None, request_id="req-1", cb=CB,
@@ -98,7 +99,7 @@ def test_새_버전을_접수하면_꺼내지_않은_옛_작업은_지움(conn):
 def test_허용하지_않은_콜백_주소는_접수하지_않음(conn):
     with pytest.raises(CallbackNotAllowed):
         submit(conn, request(cb="http://169.254.169.254/latest/meta-data"), allowed_hosts={"backend.test:8080"})
-    assert get_status(conn, 1) is None and job_rows(conn) == []
+    assert get_status(conn, "minutes", 1) is None and job_rows(conn) == []
 
 
 # ---- 처리 ----
@@ -108,10 +109,10 @@ def test_처리하면_ready_콜백과_추적_ID가_가고_payload를_비움(conn
     submit(conn, request())
     worker = make_worker(conn, fake_embedder, backend)
     assert worker.process_one()
-    assert get_status(conn, 1)["status"] == "ready" and chunk_count(conn, 1) == MINUTES_PIECES
+    assert get_status(conn, "minutes", 1)["status"] == "ready" and chunk_count(conn, 1) == MINUTES_PIECES
     (url, body, headers), = backend.calls
     assert url == CB and headers["X-Request-Id"] == "req-1"
-    assert body == {"docId": 1, "docVersion": "v1", "status": "ready", "errorCode": None, "chunkCount": MINUTES_PIECES}
+    assert body == {"sourceType": "minutes", "docId": 1, "docVersion": "v1", "status": "ready", "errorCode": None, "chunkCount": MINUTES_PIECES}
     (_, _, _, status, attempts, last_error, payload, _), = job_rows(conn)
     assert (status, attempts, last_error, payload) == ("done", 1, None, {})
     assert not worker.process_one()                  # 더 꺼낼 것이 없음
@@ -119,7 +120,7 @@ def test_처리하면_ready_콜백과_추적_ID가_가고_payload를_비움(conn
 
 def test_처리하는_동안_문서는_processing(conn, other_conn, fake_embedder):
     seen = []
-    emb = HookEmbedder(fake_embedder, on_embed=lambda: seen.append(get_status(other_conn, 1)["status"]))
+    emb = HookEmbedder(fake_embedder, on_embed=lambda: seen.append(get_status(other_conn, "minutes", 1)["status"]))
     submit(conn, request())
     make_worker(conn, emb, FakeBackend()).process_one()
     assert seen == ["processing"]
@@ -130,9 +131,9 @@ def test_넣을_항목이_없으면_재시도_없이_failed_콜백(conn, fake_em
     empty = {"schema_version": "0.1", "summary": [{"text": " ", "evidence": [{"start": 1, "end": 2}]}]}
     submit(conn, request(minutes=empty))
     make_worker(conn, fake_embedder, backend).process_one()
-    assert backend.bodies == [{"docId": 1, "docVersion": "v1", "status": "failed", "errorCode": "no_text",
+    assert backend.bodies == [{"sourceType": "minutes", "docId": 1, "docVersion": "v1", "status": "failed", "errorCode": "no_text",
                                "chunkCount": 0}]
-    status = get_status(conn, 1)
+    status = get_status(conn, "minutes", 1)
     assert (status["status"], status["errorCode"]) == ("failed", "no_text")
     (_, _, _, job_status, attempts, last_error, payload, _), = job_rows(conn)
     assert (job_status, attempts, payload) == ("failed", 1, {}) and last_error.startswith("no_text")
@@ -172,8 +173,9 @@ def test_조각_토큰_합계가_상한을_넘으면_임베딩_전에_too_large(
     worker.process_one()
     assert embedded == []                                       # 임베딩하지 않고 막음
     body = backend.bodies[0]
-    assert (body["status"], body["errorCode"]) == ("failed", "too_large")
-    assert get_status(conn, 1)["status"] == "failed"
+    assert (body["status"], body["errorCode"], body["sourceType"]) == ("failed", "too_large", "upload")
+    assert get_status(conn, "upload", 1)["status"] == "failed"
+    assert get_status(conn, "minutes", 1) is None                # 같은 번호의 회의록과 섞이지 않는다
 
 
 def test_토큰_상한은_환경변수로_바꾼다(fake_embedder):
@@ -193,6 +195,19 @@ def test_워드는_받아서_제목마다_저장하고_ready(conn, fake_embedder
     assert labels == ["문서 처음", "1. 회의실 예약 규칙", "1.1 예약 시간", "2. 정리 규칙"]
 
 
+def test_텍스트는_받아서_줄_번호_위치로_저장하고_ready(conn, fake_embedder, storage):
+    """SCRUM-309. 파일 이름(.txt)은 보지 않는다: 확장자 없는 주소로 보내도 내용으로 텍스트를 알아낸다"""
+    backend = FakeBackend()
+    storage.files["/ws/1/notes"] = (Path(__file__).parent / "fixtures" / "upload_notes_cp949.txt").read_bytes()
+    submit(conn, request(source="upload", version="sha256:txt", file_url=storage.url("/ws/1/notes")))
+    make_worker(conn, fake_embedder, backend, upload=storage.settings()).process_one()
+    assert backend.bodies[0]["status"] == "ready"
+    locations = [r[0] for r in conn.execute("SELECT location FROM rag_chunks WHERE doc_id = 1 ORDER BY chunk_index")]
+    # 메모 한 조각(309자). 가짜 임베더는 글자 하나를 토큰 하나로 세서 청크 상한(256)을 넘어 둘로 나뉜다 (실제 모델은 약 180 토큰)
+    assert len(locations) == backend.bodies[0]["chunkCount"] == 2
+    assert all(loc == {"type": "line", "lines": [1, 10], "label": "1~10줄"} for loc in locations)
+
+
 @pytest.mark.parametrize("path, code", [("/expired", "url_expired"), ("/error", "download_failed"),
                                         ("/ws/1/old.doc", "unsupported_format"), ("/ws/1/locked.docx", "encrypted")])
 def test_업로드_실패는_다시_시도하지_않고_바로_알린다(conn, fake_embedder, storage, path, code):
@@ -204,6 +219,17 @@ def test_업로드_실패는_다시_시도하지_않고_바로_알린다(conn, f
     make_worker(conn, fake_embedder, backend, upload=storage.settings()).process_one()
     assert backend.bodies[0]["status"] == "failed" and backend.bodies[0]["errorCode"] == code
     assert job_rows(conn)[0][3:5] == ("failed", 1)
+
+
+def test_받지_않는_형식은_unsupported_format(conn, fake_embedder, storage):
+    """RAG_UPLOAD_FORMATS 에서 뺀 형식은 읽을 수 있어도 받지 않는다"""
+    backend = FakeBackend()
+    storage.files["/ws/1/notes"] = (Path(__file__).parent / "fixtures" / "upload_notes_cp949.txt").read_bytes()
+    submit(conn, request(source="upload", version="sha256:off", file_url=storage.url("/ws/1/notes")))
+    upload = dataclasses.replace(storage.settings(), formats=frozenset({"pdf", "docx"}))
+    make_worker(conn, fake_embedder, backend, upload=upload).process_one()
+    assert backend.bodies[0]["status"] == "failed" and backend.bodies[0]["errorCode"] == "unsupported_format"
+    assert chunk_count(conn, 1) == 0
 
 
 def test_일시_실패는_뒤로_미뤄_다시_처리(conn, fake_embedder):
@@ -226,7 +252,7 @@ def test_일시_실패를_세_번_하면_internal_error(conn, fake_embedder):
     for _ in range(3):
         conn.execute("UPDATE rag_jobs SET run_after = now()")
         worker.process_one()
-    assert backend.bodies == [{"docId": 1, "docVersion": "v1", "status": "failed", "errorCode": "internal_error",
+    assert backend.bodies == [{"sourceType": "minutes", "docId": 1, "docVersion": "v1", "status": "failed", "errorCode": "internal_error",
                                "chunkCount": 0}]
     assert job_rows(conn)[0][3:5] == ("failed", 3)
 
@@ -246,9 +272,9 @@ def test_꺼낼_때_이미_새_버전이면_임베딩하지_않고_버림(conn, 
 def test_처리_도중_지워지면_콜백_없이_버림(conn, other_conn, fake_embedder):
     backend = FakeBackend()
     submit(conn, request())
-    emb = HookEmbedder(fake_embedder, on_embed=lambda: delete_document(other_conn, 1))
+    emb = HookEmbedder(fake_embedder, on_embed=lambda: delete_document(other_conn, "minutes", 1))
     make_worker(conn, emb, backend).process_one()
-    assert backend.calls == [] and get_status(conn, 1) is None and chunk_count(conn, 1) == 0
+    assert backend.calls == [] and get_status(conn, "minutes", 1) is None and chunk_count(conn, 1) == 0
 
 
 # ---- 동시성·회수 ----
@@ -296,7 +322,7 @@ def test_콜백이_끝내_실패해도_문서는_ready_로_남음(conn, fake_emb
     backend = FakeBackend((False, False, 400))
     submit(conn, request())
     make_worker(conn, fake_embedder, backend).process_one()
-    assert get_status(conn, 1)["status"] == "ready"
+    assert get_status(conn, "minutes", 1)["status"] == "ready"
     assert job_rows(conn)[0][3:6] == ("done", 1, "callback_failed")
 
 
@@ -305,7 +331,7 @@ def test_콜백이_끝내_실패해도_문서는_ready_로_남음(conn, fake_emb
 def test_문서를_지우면_그_문서의_작업도_지움(conn):
     submit(conn, request(doc_id=1))
     submit(conn, request(doc_id=2))
-    delete_document(conn, 1)
+    delete_document(conn, "minutes", 1)
     assert [r[1] for r in job_rows(conn)] == [2]
 
 
@@ -380,3 +406,48 @@ def test_연결이_끊기면_다시_접속해_대기_작업을_처리(conn, fake
         w.close()
     assert backend.bodies[0]["status"] == "ready"
     assert chunk_count(conn, 1) == MINUTES_PIECES
+
+
+# ---- 진행률 (SCRUM-339) ----
+
+class WatchingEmbedder:
+    """묶음이 끝날 때마다(작업자가 진행률을 적은 뒤) 다른 연결로 상태 조회의 progress 를 본다."""
+
+    def __init__(self, inner, other_conn):
+        self.inner, self.other_conn, self.seen = inner, other_conn, []
+        self.model_id, self.dim, self.max_tokens = inner.model_id, inner.dim, inner.max_tokens
+
+    def passage_tokens(self, text):
+        return self.inner.passage_tokens(text)
+
+    def embed_passages(self, texts, on_progress=None):
+        self.seen.append(get_status(self.other_conn, "minutes", 1)["progress"])     # 나누기 직후 (0, 전체)
+
+        def watch(done, total):
+            on_progress(done, total)
+            self.seen.append(get_status(self.other_conn, "minutes", 1)["progress"])
+        return self.inner.embed_passages(texts, on_progress=watch)
+
+
+def test_처리하는_동안_진행률이_오르고_끝나면_100(conn, other_conn, fake_embedder):
+    fake_embedder.batch_size = 1                                     # 시험 회의록 4항목 → 묶음 4번
+    emb = WatchingEmbedder(fake_embedder, other_conn)
+    submit(conn, request())
+    assert get_status(conn, "minutes", 1)["progress"] == 0
+    make_worker(conn, emb, FakeBackend()).process_one()
+    assert emb.seen == [0, 25, 50, 75, 99]                           # 저장 전에는 99 에서 멈춤
+    assert get_status(conn, "minutes", 1)["progress"] == 100
+
+
+def test_진행률을_적지_못해도_문서는_ready_이고_경고는_한_번(conn, fake_embedder, monkeypatch, caplog):
+    def broken(*args):
+        raise RuntimeError("진행률 기록 실패 흉내")
+    monkeypatch.setattr("rag.worker.set_progress", broken)
+    fake_embedder.batch_size = 1
+    backend = FakeBackend()
+    submit(conn, request())
+    with caplog.at_level("WARNING", logger="rag.worker"):
+        make_worker(conn, fake_embedder, backend).process_one()
+    assert get_status(conn, "minutes", 1)["status"] == "ready"
+    assert backend.bodies[0]["status"] == "ready"
+    assert sum("진행률 기록 실패" in r.getMessage() for r in caplog.records) == 1

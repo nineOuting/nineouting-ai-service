@@ -9,7 +9,7 @@ from minutes.placement import (CHECK_FAILED, LLM_FAILED, LLM_TIMEOUT, PromptErro
                                parse_reply, place)
 from minutes.relayout import build_relayout
 from minutes_fakes import GOOD, ITEMS, ScriptLLM, load_request, previous_lines_of
-from rag.llm import LLMError, LLMTimeout
+from shared.llm import LLMError, LLMTimeout
 
 
 @pytest.fixture
@@ -58,8 +58,8 @@ def test_지난_답의_문제를_붙인다(materials):
 
 
 def test_지시문을_읽는다():
-    assert load_prompt().version == "placement-v8"                  # 번호가 가장 큰 파일
-    for version in ("v1", "v2", "v3", "v4", "v5", "v6", "v7"):
+    assert load_prompt().version == "placement-v10"                 # 번호가 가장 큰 파일
+    for version in ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9"):
         prompt = load_prompt(version)
         assert prompt.version == f"placement-{version}"
         assert "JSON" in prompt.text and "결정 확인 필요" in prompt.text
@@ -90,6 +90,22 @@ def test_답에_글이_붙어_와도_쓰지_않는다(materials):
     answer = with_change(m1={"m": "m1", "section": 2, "text": "1차 배포를 10월 31일로 정했다."})
     result, problems = check(answer, materials, len(ITEMS))
     assert problems == [] and result.sections["m1"] == 1
+
+
+def test_묶는_기준을_0부터_센_칸_위치로_읽는다(materials):
+    result, problems = check({**GOOD, "grouping": {"1": "안건", "4": "담당자"}}, materials, len(ITEMS))
+    assert problems == [] and result.grouping == {0: "안건", 3: "담당자"}
+
+
+@pytest.mark.parametrize("grouping, expected", [
+    ({"9": "안건", "2": "날짜", "x": "안건", "3": "종류"}, {2: "종류"}),     # 없는 칸, 목록에 없는 기준, 칸 번호 아님
+    ("안건", {}),
+    (None, {}),
+])
+def test_읽을_수_없는_묶는_기준은_빼고_검사에_걸리지_않는다(materials, grouping, expected):
+    answer = dict(GOOD) if grouping is None else {**GOOD, "grouping": grouping}
+    result, problems = check(answer, materials, len(ITEMS))
+    assert problems == [] and result.grouping == expected
 
 
 @pytest.mark.parametrize("answer, expected", [
@@ -201,3 +217,39 @@ def test_다시_배치에서도_이전_줄은_모두_한_곳에_한_번씩이어
     assert check({"placements": placed, "unplaced": []}, materials, 4)[1] == ["m10가 placements에도 unplaced에도 없음"]
     ok, problems = check({"placements": placed, "unplaced": ["m10"]}, materials, 4)
     assert problems == [] and ok.unplaced == ("m10",)
+
+
+# ---- 폴백 모델 (shared/llm.py FallbackLLM, 서버에서만 붙는다)
+
+def test_형식_검사에_걸려도_폴백은_부르지_않는다(materials):
+    from shared.llm import FallbackLLM
+    primary, spare = ScriptLLM("JSON 아님", GOOD), ScriptLLM(GOOD)
+    outcome = place(ITEMS, materials, FallbackLLM(primary, spare), timeout_s=60)
+    assert outcome.error_code is None and outcome.attempts == 2 and outcome.fallback_calls == 0
+    assert spare.calls == []
+
+
+def test_기본_모델_호출이_실패하면_폴백이_답하고_횟수를_센다(materials):
+    from shared.llm import FallbackLLM
+    primary, spare = ScriptLLM(LLMTimeout("ReadTimeout")), ScriptLLM(GOOD)
+    outcome = place(ITEMS, materials, FallbackLLM(primary, spare), timeout_s=60)
+    assert outcome.error_code is None and outcome.attempts == 1 and outcome.fallback_calls == 1
+
+
+def test_폴백까지_실패하면_다시_부를_때는_폴백만_부른다(materials):
+    from shared.llm import FallbackLLM
+    primary, spare = ScriptLLM(LLMError("APIError")), ScriptLLM(LLMTimeout("ReadTimeout"), GOOD)
+    outcome = place(ITEMS, materials, FallbackLLM(primary, spare), timeout_s=60)
+    assert outcome.error_code is None and outcome.attempts == 2 and outcome.fallback_calls == 1
+    assert (len(primary.calls), len(spare.calls)) == (1, 2)          # 다시 부를 때는 기본 모델을 건너뜀
+
+
+def test_초안_로그에_폴백이_답한_횟수가_남는다(caplog):
+    import logging
+    from shared.llm import FallbackLLM
+    caplog.set_level(logging.INFO, logger="minutes")
+    make_draft(load_request(), FallbackLLM(ScriptLLM(LLMError("APIError")), ScriptLLM(GOOD)))
+    assert "초안 완료" in caplog.text and "fallback_calls=1" in caplog.text
+    caplog.clear()
+    make_draft(load_request(), ScriptLLM(GOOD))
+    assert "초안 완료" in caplog.text and "fallback_calls" not in caplog.text   # 폴백이 없으면 남기지 않는다

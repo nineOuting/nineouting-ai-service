@@ -7,7 +7,7 @@
       "agendaId": 101,
       "status": "DECISION_CHECK",
       "statusReason": {
-        "text": "결정할 사항 1개 중 0개가 결정됨 (결정 확인 필요 1개)",
+        "text": "결정할 사항 1개 중 0개가 결정됐어요 (결정 확인 필요 1개)",
         "evidenceSeqs": [
           44,
           45
@@ -23,7 +23,8 @@
             45
           ],
           "edited": false,
-          "needsCheck": false
+          "needsCheck": false,
+          "statusEdited": false
         }
       ],
       "summary": [
@@ -116,7 +117,7 @@
       "agendaId": 102,
       "status": "DISCUSSING",
       "statusReason": {
-        "text": "결정할 사항 1개 중 0개가 결정됨 (미결 1개)",
+        "text": "결정할 사항 1개 중 0개가 결정됐어요 (미결 1개)",
         "evidenceSeqs": [
           47,
           48
@@ -132,7 +133,8 @@
             48
           ],
           "edited": false,
-          "needsCheck": false
+          "needsCheck": false,
+          "statusEdited": false
         }
       ],
       "summary": [
@@ -201,7 +203,8 @@
           "decisionText": "아직 논의되지 않았어요",
           "evidenceSeqs": [],
           "edited": false,
-          "needsCheck": false
+          "needsCheck": false,
+          "statusEdited": false
         }
       ],
       "summary": [],

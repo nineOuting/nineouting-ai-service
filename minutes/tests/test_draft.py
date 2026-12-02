@@ -8,7 +8,7 @@ from minutes.draft import FAILED, INPUT_TOO_LONG, MAX_MATERIALS, SUCCEEDED, make
 from minutes.lines import EMPTY_SECTION
 from minutes.placement import RELAYOUT_KIND, load_prompt
 from minutes_fakes import GOOD, ScriptLLM, load_request, previous_lines_of
-from rag.llm import LLMError, LLMTimeout
+from shared.llm import LLMError, LLMTimeout
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ def test_정상이면_양식_칸마다_줄과_글이_나온다(body):
     by_title = {s["title"]: s for s in result["sections"]}
     assert by_title["결정 사항"]["content"] == "- 배포 일정: 1차 배포를 10월 30일(목)로 정함"
     assert by_title["미결 안건"]["content"] == (
-        "- 예산: 광고 예산 승인\n"
+        "- 예산: 월 사용량을 확인하기 전이라 승인 여부를 정하지 못함\n"
         "- 회식 장소: 회식 장소 확정 (결정 확인 필요: 강남역 근처로 정함)")
     assert by_title["결정 사항"]["evidence"][0]["sources"] == [
         {"agendaId": 101, "kind": "decision", "id": None, "decisionPointId": 7}]
@@ -152,4 +152,4 @@ def test_다시_배치는_다시_배치_지시문을_쓰고_처음_초안은_칸
     make_draft(relayout_body(body, lines), llm)
     make_draft(body, llm)
     assert llm.calls[0][0] == load_prompt(kind=RELAYOUT_KIND).text and llm.calls[1][0] == load_prompt().text
-    assert load_prompt(kind=RELAYOUT_KIND).version == "relayout-v2"
+    assert load_prompt(kind=RELAYOUT_KIND).version == "relayout-v4"

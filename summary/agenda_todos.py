@@ -19,6 +19,8 @@ agenda_items.py 의 공통 뼈대를 쓰고, 이 파일은 프롬프트, 항목 
 규칙
   - 기한은 날짜로 바꾸지 않고 말한 그대로 둔다 (상대 표현을 날짜로 바꾸면 틀리기 쉽고, 틀린 날짜가 더 위험하다).
   - assigneeName 과 dueText 는 근거 줄의 글에 그대로 있어야 한다. 없으면 그 값을 null 로 바꾸고 unclear 를 켠다 (모델이 지어낸 값을 막는다).
+  - 기한은 언제 할지 일정·작업에 묶인 때다 ("수요일까지", "이따가 멘토링 할 때"). "바로바로", "그때그때", "나중에"처럼
+    방식·빈도나 막연한 때만 말한 dueText 는 코드가 null 로 바꾼다 (할 일 자체는 그대로 두고 unclear 도 바꾸지 않는다).
   - 화자를 구분하지 않으므로 "제가 할게요"는 이름이 없다 (UNASSIGNED).
   - 안건에 연결된 줄이 1개 이상이면 호출한다 (한 줄로도 할 일이 생긴다). 호출 전에 신호 단어로 거르지 않는다.
 
@@ -39,6 +41,9 @@ from agenda_items import AgendaItemExtractor, ItemCfg, unquote_trivial, replace_
 from meeting_summary import build_char_stream, squash  # noqa: E402
 
 TASK = "agenda_todos"
+# 기한이 아닌 말: 방식·빈도("바로바로", "그때그때")나 막연한 때("나중에")만 있는 dueText. 공백을 뺀 글 전체가 이 꼴일 때만 지운다
+# (예: "나중에 회의 끝나고"처럼 구체적인 때가 붙으면 남긴다). 2026-12-02 기한 기준 (평가 정답표 b_items_truth.json 메모)
+_NOT_DUE = re.compile(r"(바로바로|그때그때|수시로|틈틈이|틈나는대로|틈날때마다|계속|항상|꾸준히|자주|매번|언제든지?|언제나|나중에|추후에?|이후에?|다음에)(요|에)?")
 MATCHED, UNASSIGNED, NOT_IN_ROSTER, AMBIGUOUS = "MATCHED", "UNASSIGNED", "NOT_IN_ROSTER", "AMBIGUOUS"
 
 SYSTEM_PROMPT = """너는 회의에서 한 안건에 나온 할 일을 뽑는 도구야. 입력은 STT가 만든 전사 줄이고, 줄마다 [번호 mm:ss]가 붙어 있어. [맞장구]가 붙은 줄은 짧은 호응이야.
@@ -157,6 +162,7 @@ class AgendaTodos(AgendaItemExtractor):
         super().__init__(classifier, cfg, llm=llm, id_prefix=id_prefix, now=now)
         self.roster = []              # [{"user_id", "name"}]
         self.scrubbed = 0             # 근거 줄에 없어서 null 로 바꾼 이름·기한 수
+        self.not_due = 0              # 방식·빈도·막연한 때라서 null 로 바꾼 기한 수
 
     def set_roster(self, attendees):
         """참석자 명단을 통째로 바꾼다. userId 가 겹치면 먼저 온 항목만 쓴다."""
@@ -201,6 +207,9 @@ class AgendaTodos(AgendaItemExtractor):
         if due is not None and squash(due) not in stream:
             due, unclear = None, True
             self.scrubbed += 1
+        if due is not None and _NOT_DUE.fullmatch(squash(due)):     # 방식·빈도·막연한 때는 기한이 아니다
+            due = None
+            self.not_due += 1
         task = unquote_trivial(d["task"].strip(), [name] + [p["name"] for p in self.roster])
         return [], {"task": task, "assignee_name": name, "assignee_user_id": None, "due_text": due, "unclear": unclear}
 
@@ -246,6 +255,7 @@ class AgendaTodos(AgendaItemExtractor):
         with self.lock:
             out["unclear"] = sum(1 for st in self.ag.values() for it in st["items"] if it["data"]["unclear"])
             out["scrubbed"] = self.scrubbed
+            out["notDue"] = self.not_due
             out["roster"] = len(self.roster)
         return out
 
@@ -386,6 +396,16 @@ def selftest():
     b = items(t)
     assert len(b) == 1 and (b[0]["assigneeName"], b[0]["dueText"], b[0]["unclear"], b[0]["assigneeStatus"]) == (None, None, True, UNASSIGNED), b
     assert t.scrubbed == 2 and t.rejected == 0
+    # 6-1) 방식·빈도·막연한 때만 말한 기한은 지우고(할 일과 unclear 는 그대로), 일정·작업에 묶인 때는 남긴다 (2026-12-02 기한 기준)
+    for due, keep in (("바로바로", False), ("그때그때요", False), ("나중에", False), ("수시로", False),
+                      ("이따가 멘토링 할 때", True), ("나중에 회의 끝나고", True), ("바로", True), ("수요일까지", True)):
+        mk = ans(("QA 일정표 공유", None, due, False, [[1, 1]]))
+        c, t = fresh(llm=lambda u, mk=mk: mk)
+        feed(c, [ln(1, 0, f"배포 일정 QA 일정표 {due} 공유해 주세요"), L2], 5000)
+        t.process()
+        b = items(t)
+        assert len(b) == 1 and b[0]["dueText"] == (due if keep else None) and b[0]["unclear"] is False, (due, b)
+        assert t.not_due == (0 if keep else 1) and t.scrubbed == 0 and t.info()["notDue"] == t.not_due, due
     ok = ans(("QA 일정표 공유", "철수님", "수요일까지", False, [[1, 1]]))
     c, t = fresh(llm=lambda u: ok, roster=ROSTER)
     feed(c, [L1, L2], 5000)
@@ -532,7 +552,7 @@ def selftest():
     t.process()
     info = t.info()
     assert set(info) == {"agendas", "items", "edited", "needsCheck", "calls", "errors", "rejected", "halted", "unclear", "scrubbed",
-                         "roster", "promptVersion"} and info["unclear"] == 1 and info["roster"] == 2 and info["promptVersion"] == "v1", info
+                         "notDue", "roster", "promptVersion"} and info["unclear"] == 1 and info["roster"] == 2 and info["promptVersion"] == "v1", info
 
     # 15-2) 프롬프트 v2: 받아쓰기 오류를 맥락으로 고쳐 쓰고 정정 목록을 코드가 검사한다. 이름·기한은 고치지 않는다
     import agenda_items as _ai

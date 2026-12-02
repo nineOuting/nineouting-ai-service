@@ -46,7 +46,7 @@ import eval_agenda_summary as es  # noqa: E402
 CRITERIA = {                         # 제안 기준. 실행 전에 확인받는다
     "opinions": {"recall": 0.70, "precision": 0.70, "evidenceInAgenda": 0.90},
     "todos": {"recall": 0.60, "precision": 0.50, "evidenceInAgenda": 0.90,
-              "maxExtraInNoTodoAgendas": 1, "maxFilledAssigneeOrDue": 1},
+              "maxExtraInNoTodoAgendas": 1, "maxInventedAssigneeOrDue": 1},     # 2026-12-02: 정답에 없는 담당자·기한 수(정답표가 시점 기한을 담게 되어 '채운 수' 대신)
     "synthetic": {"expectedFound": 4, "maxInvented": 0},     # 지어낸 대화에서 기대한 4건을 모두 찾고 지어낸 값이 없어야 한다
 }
 OUT_TOK_PER_CALL = {"opinions": 400, "todos": 200}           # 호출 한 번의 출력 추정 (최대치에 가깝게 잡음)
@@ -174,6 +174,9 @@ def _norm(x):
 
 
 def _due_ok(out_due, truth_due):
+    """정답 기한은 글 하나 또는 같은 때를 가리키는 여러 표기의 목록(그중 하나와 맞으면 정답)."""
+    if isinstance(truth_due, list):
+        return any(_due_ok(out_due, t) for t in truth_due) if truth_due else not _norm(out_due)
     a, b = _norm(out_due), _norm(truth_due)
     if not b:
         return not a
@@ -251,8 +254,12 @@ def judge_pass(target, sc):
          "evidenceInAgenda": ok(sc["evidenceInAgenda"], c["evidenceInAgenda"])}
     if target == "todos":
         r["maxExtraInNoTodoAgendas"] = len(sc["extraInNoTodoAgendas"]) <= c["maxExtraInNoTodoAgendas"]
-        r["maxFilledAssigneeOrDue"] = sc["filledAssigneeOrDue"] <= c["maxFilledAssigneeOrDue"]
     return r
+
+
+def judge_fields(fields):
+    """정답에 없는 담당자·기한(지어낸 값으로 세는 것)의 합이 기준 이하인가. 시점도 기한으로 보는 정답표(2026-12-02) 기준."""
+    return fields["assigneeInvented"] + fields["dueInvented"] <= CRITERIA["todos"]["maxInventedAssigneeOrDue"]
 
 
 # --------------------------------------------------------------------------------------
@@ -372,7 +379,8 @@ def main():
             r["score"] = score(t, board[t], truth, gold)
             r["pass"] = judge_pass(t, r["score"])
             if t == "todos":
-                r["fields"] = score_fields(board[t], truth, gold)          # 참고 지표: 기준 통과 판정에는 넣지 않음
+                r["fields"] = score_fields(board[t], truth, gold)
+                r["pass"]["maxInventedAssigneeOrDue"] = judge_fields(r["fields"])
                 r["cancelled"] = score_cancelled(board[t], cancelled, truth, gold)
         result["targets"][t] = r
         total_krw += cst["krw"]; total_usd += cst["usd"]; total_calls += rec.calls

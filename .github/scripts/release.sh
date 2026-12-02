@@ -3,7 +3,8 @@
 #   main: 머지마다 정식 버전. 처음 v1.0.0, 그다음 패치 번호만 하나씩 (v1.0.1, v1.0.2 ...)
 #         코드가 똑같은(트리가 같은) dev 사전 릴리스를 찾아 그 DEV 이미지를 "검증 이미지"로 적는다 (2026-12-01).
 #         prod를 켜면 이 digest를 그대로 승격한다. main에만 있는 변경이 있으면 짝이 없어 실패한다
-#   dev:  DEV 이미지마다 <다음 정식 버전>-dev.<순번> 사전 릴리스 (v1.0.1-dev.1, v1.0.1-dev.2 ...)
+#         2026-12-02부터 정식 릴리스 때만 서버(DEV, 지금의 운영 서버)에 배포한다. release 작업이 이 버전으로 배포 PR을 만든다
+#   dev:  배포하지 않는다. DEV 이미지마다 <다음 정식 버전>-dev.<순번> 사전 릴리스 (v1.0.1-dev.1, v1.0.1-dev.2 ...)
 #         DEV ECR 이미지에도 같은 버전 태그를 더한다 (배포는 지금처럼 digest로)
 #
 #   bash release.sh dev|main          실제 릴리스
@@ -100,6 +101,10 @@ if [[ -z "$existing" ]]; then
   echo "Released $version at $sha"
 else
   echo "Already released $version at $sha"
+fi
+# main은 이 버전으로 서버 배포 PR을 만든다 (2026-12-02, SCRUM-476: 정식 릴리스 때만 배포)
+if [[ "$mode" == main ]]; then
+  echo "version=$version" >> "${GITHUB_OUTPUT:-/dev/null}"
 fi
 
 # DEV ECR 이미지에 버전 태그를 더한다. 같은 태그가 이미 그 이미지에 있으면 넘어간다 (태그는 IMMUTABLE)

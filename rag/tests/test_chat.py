@@ -444,14 +444,14 @@ def test_마감이_지났으면_AI를_부르지_않고_llm_timeout(searched):
 # ---- 지시문·설정 ----
 
 def test_지시문을_읽고_버전이_있음():
-    assert PROMPTS.chat.version == "chat-v6" and NO_ANSWER in PROMPTS.chat.text and "<고친 질문>" in PROMPTS.chat.text
+    assert PROMPTS.chat.version == "chat-v7" and NO_ANSWER in PROMPTS.chat.text and "<고친 질문>" in PROMPTS.chat.text
     for word in ("올린 날", "지금 진행 중", "결정 확인 필요", "지금 안건", "질문한 사용자의 할 일", "<질문한 사람>",
-                 "[일반]", "<지금>", "실시간 요약", "STT 불확실", "들린 대로"):
+                 "[일반]", "<지금>", "실시간 요약", "STT 불확실", "들린 대로", "줄글 2~3문장", "5줄까지"):
         assert word in PROMPTS.chat.text
-    assert [chat_prompts(v).chat.version for v in ("v1", "v2", "v3", "v4", "v5")] == [
-        "chat-v1", "chat-v2", "chat-v3", "chat-v4", "chat-v5"]
+    assert [chat_prompts(v).chat.version for v in ("v1", "v2", "v3", "v4", "v5", "v6")] == [
+        "chat-v1", "chat-v2", "chat-v3", "chat-v4", "chat-v5", "chat-v6"]
     assert PROMPTS.rewrite.version == "rewrite-v1"
-    assert chat_prompts("chat-v6", "v1") == PROMPTS
+    assert chat_prompts("chat-v7", "v1") == PROMPTS
 
 
 def test_없는_지시문_버전이면_챗봇만_503():

@@ -31,13 +31,13 @@
   필드 모양              v0.7 요청이면 title·type·aiFilled·content·evidence. v0.6 요청(items)이면 지금처럼 title·content·evidence
 
 AI 가 채우는 표 필드 (명세 7.6, 5.9)
-  열·칸       표 채우기(table.py)가 정한 값. 필드 모양에 columns 가 더해진다
+  열·칸       표 채우기(table.py)가 정한 값. 필드 모양에 columns 가 더해진다. 번호 열(No·번호 등)은 행 순서대로 1부터 (SCRUM-487)
   행          줄과 같은 순서·근거·표시·출처에 sentence 대신 cells. content 는 마크다운 표
   빈 표       놓인 재료가 없으면 columns []·"해당 내용 없음"·evidence []
 """
 from .models import (BY_AGENDA, BY_ASSIGNEE, BY_KIND, CHECKLIST, FREE, KIND_NAMES, LIST, NO_GROUPING, TABLE, Field,
                      Material, Placement, Table)
-from .table import markdown
+from .table import markdown, numbered
 
 EMPTY_SECTION = "해당 내용 없음"
 _SENTENCE_ENDS = (".", "!", "?")
@@ -58,7 +58,8 @@ def build_sections(fields: list[Field | str], materials: list[Material], placeme
             section.update(content=field.content, evidence=[])
         elif field.type == TABLE:
             table = tables.get(i)
-            rows = [row_of(m, table.rows[m.ref]) for m in ms] if ms else []
+            cells = numbered(table.columns, [table.rows[m.ref] for m in ms]) if ms else []    # 번호 열은 행 순서대로 1부터
+            rows = [row_of(m, c) for m, c in zip(ms, cells)]
             section.update(columns=list(table.columns) if ms else [],
                            content=markdown(table, [r["cells"] for r in rows]) if ms else EMPTY_SECTION,
                            evidence=rows)

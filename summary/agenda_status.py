@@ -41,7 +41,8 @@
       AUTO 로 보내면 AI 판정으로 돌아간다. 사용자 지정, 그보다 먼저 고친 결정 내용, AI의 결정 잠금을 모두 푼다. 안건 상태는 이 상태들에서 그대로 규칙으로 정한다.
       결정으로 정했는데 결정 내용이 없으면 고정 문구를 쓰고 needsCheck 를 켠다 (결정 내용은 decision-edits 로 적는다).
     * AI가 낸 결정(DECIDED)은 잠근다: 다시 판정해도 상태·결정 내용·근거를 바꾸지 않는다. 그 뒤 판정이 미결(undecided)이나
-      확인 필요(check)로 나오면 바꾸지는 않고 needsCheck(contested)만 켠다. 한 번 켜진 표시는 결정(decided)으로 다시 나와도 끄지 않는다.
+      확인 필요(check)로 나오면 바꾸지는 않고 needsCheck(contested)만 켠다. 단 그 판정의 근거에 잠근 뒤의 새 줄(또는 글이 바뀐 줄)이
+      있거나 결정의 근거 줄이 바뀌거나 빠졌을 때만 켠다. 잠글 때와 같은 줄만 근거면 같은 말을 다르게 읽은 것으로 본다. 한 번 켜진 표시는 결정(decided)으로 다시 나와도 끄지 않는다.
       끄는 것은 사용자 조치뿐이다: AUTO, 결정으로 정하기(status-edits), 결정 내용 고치기(decision-edits). 문구가 바뀌면 잠금째 풀린다.
       확인 필요(check)와 미결 사항은 잠그지 않는다.
       결정할 사항의 문구가 바뀌면 그 사항의 잠금은 풀린다 (이전 결정은 새 문구의 결정이 아니다).
@@ -214,6 +215,14 @@ def _new_state():
     return {"pts": {}, "reflected": {}, "wait_since": None, "dirty": False, "sig": None}
 
 
+def _new_grounds(locked, ids, lines):
+    """잠긴 사항의 판정이 번복 신호가 될 수 있는가. lines: 지금 이 안건의 줄 (줄 id -> 글의 해시), ids: 이번 판정의 근거 줄.
+    근거에 잠글 때 없던 줄이나 글이 바뀐 줄이 있거나, 결정의 근거 줄이 바뀌거나 빠졌으면 True.
+    잠글 때와 같은 줄만 근거면 같은 말을 다르게 읽은 것으로 보고 False."""
+    seen = locked["seen"]
+    return any(seen.get(i) != lines.get(i) for i in ids) or any(lines.get(i) != seen.get(i) for i in locked["evidence"])
+
+
 def _parse_points(raw, n):
     """모델 응답 -> {사항 순번: (verdict, text, evidence)}. 형식이 틀리면 ValueError (메시지에는 입력 내용을 넣지 않는다)."""
     d = parse_llm_json(raw)
@@ -268,7 +277,7 @@ class AgendaStatusJudge:
         self.cfg = cfg or StatusCfg()
         self.llm = llm or make_llm(self.cfg)
         self.lock = threading.RLock()
-        self.ag = {}                  # 안건 key -> 상태 {"pts", "reflected", "wait_since", "dirty", "sig"}. pts: 사항 key -> {"status", "text", "evidence", "fixed", "locked", "contested"}
+        self.ag = {}                  # 안건 key -> 상태 {"pts", "reflected", "wait_since", "dirty", "sig"}. pts: 사항 key -> {"status", "text", "evidence", "fixed", "locked", "contested"}, 결정이면 "seen"
         self.known = set()            # 안건 목록에 한 번이라도 있었던 key (사라졌는지 가리는 데 쓴다)
         self.known_points = set()     # 안건 목록에 한 번이라도 있었던 (안건 key, 사항 key)
         self.edits = {}               # (안건 key, 사항 key) -> 사람이 고친 결정 내용 {"text", "evidence", "needs_check", "sig", "ack"}
@@ -595,7 +604,7 @@ class AgendaStatusJudge:
             counts[verdict] = counts.get(verdict, 0) + 1
             old = st["pts"].get(p["key"])
             if old is not None and old.get("locked"):        # AI가 낸 결정은 잠겨 있다: 상태·내용·근거를 바꾸지 않는다
-                if verdict in ("undecided", "check"):        # 결정을 뒤집거나 약하게 만드는 말이 나왔다: 바꾸지는 않고 확인 필요만 켠다
+                if verdict in ("undecided", "check") and _new_grounds(old, ids, job["reflected"]):   # 결정을 뒤집거나 약하게 만드는 말이 나왔다: 바꾸지는 않고 확인 필요만 켠다
                     if not old["contested"]:
                         self.contested_raised[verdict] += 1  # 얼마나 자주 켜지는지 보려고 센다 (내용은 남기지 않는다)
                         log.info("결정 번복 신호 meeting=%s verdict=%s", self.c.meeting_id, verdict)
@@ -607,6 +616,8 @@ class AgendaStatusJudge:
             else:
                 st["pts"][p["key"]] = {"status": VERDICT_STATUS[verdict], "text": text, "evidence": list(ids), "fixed": False,
                                        "locked": verdict == "decided", "contested": False}
+                if verdict == "decided":
+                    st["pts"][p["key"]]["seen"] = job["reflected"]   # 잠글 때 이 안건에 있던 줄 (줄 id -> 글의 해시). 그 뒤의 번복 신호가 새 줄에서 왔는지 본다
         texts = dict(job["psig"])
         for p in job["points"]:                              # 판정 전에 사용자가 정한 사항(재시작 직후 등)은 첫 판정 결과로 고정한다
             pin = self.pins.get((job["key"], p["key"]))
@@ -1396,6 +1407,86 @@ def selftest():
     feed(c, [ln(3, 8000, "배포 다시 생각해봐요"), ln(4, 9000, "배포 이전 결정은 보류해요")], 10000)
     assert j.process() == 2 and j.rejected == 0, "잠긴 결정은 탈락으로 세지 않는다"
     assert stat(j)["status"] == DECIDED and stat(j)["points"][0]["needsCheck"] is False and j.info()["contested"] == 0, "검증 탈락은 신호가 아니다"
+
+    # 21-10) 번복 신호는 잠긴 뒤의 새 줄이 근거에 있을 때만 켠다. 잠글 때 이미 있던 줄만 근거면 같은 말을 다르게 읽은 것으로 보고 켜지 않는다
+    LK = [ln(1, 0, "배포는 목요일로"), ln(2, 4000, "배포 동의해요")]
+
+    def locked(*later):
+        plan = [answer("decided", "배포는 목요일", [(1, 2)])] + list(later)
+        c, j = fresh(llm=lambda u: plan.pop(0))
+        feed(c, LK, 5000)
+        j.process()
+        assert stat(j)["status"] == DECIDED and stat(j)["points"][0]["needsCheck"] is False
+        return c, j
+
+    def need(j):
+        p = stat(j)["points"][0]
+        assert stat(j)["status"] == DECIDED and p["decisionText"] == "배포는 목요일" and p["evidenceSeqs"] == [1, 2], p
+        return p["needsCheck"]
+
+    for verdict in ("check", "undecided"):
+        n_log = sum("결정 번복 신호" in r for r in records)
+        c, j = locked(answer(verdict, "배포는 목요일 같아요", [(1, 2)]), answer(verdict, "배포를 다시 정하자는 말이 나왔어요", [(1, 1), (4, 4)]))
+        feed(c, [ln(3, 8000, "배포 장비는 뭘 쓰죠")], 9000)
+        assert j.process() == 1 and need(j) is False, (verdict, "예전 줄만 근거면 켜지 않는다")
+        assert j.info()["contested"] == 0 and j.info()["contestedRaised"] == {"undecided": 0, "check": 0}
+        assert sum("결정 번복 신호" in r for r in records) == n_log, "켜지 않으면 로그도 없다"
+        feed(c, [ln(4, 12000, "배포 목요일은 안 될 것 같아요")], 13000)
+        assert j.process() == 1 and need(j) is True, (verdict, "새 줄이 하나라도 근거에 있으면 켠다")
+        assert j.info()["contestedRaised"][verdict] == 1
+    # 기준은 마지막 판정이 아니라 잠근 때다: 잠긴 뒤에 와서 한 번 결정으로 판정된 줄도, 나중에 번복의 근거가 되면 켠다
+    c, j = locked(answer("decided", "배포는 목요일", [(1, 3)]), answer("undecided", "배포를 다시 정하자는 말이 나왔어요", [(3, 3)]))
+    feed(c, [ln(3, 8000, "배포 목요일은 안 될 것 같아요")], 9000)
+    assert j.process() == 1 and need(j) is False
+    feed(c, [ln(4, 12000, "배포 얘기는 여기까지 해요")], 13000)
+    assert j.process() == 1 and need(j) is True, "잠긴 뒤의 줄이면 앞서 판정한 줄이어도 켠다"
+    # 앞 시각의 줄이 늦게 들어와도 잠글 때 없던 줄이면 새 줄이다
+    c, j = locked(answer("undecided", "배포를 다시 정하자는 말이 나왔어요", [(2, 2)]))
+    feed(c, [ln(9, 2000, "배포 목요일은 안 될 것 같아요")], 9000)
+    assert j.process() == 1 and need(j) is True, "시각이 아니라 잠글 때 있었는지로 본다"
+    # 여러 사항: 다른 사항 이야기로 다시 판정하면서 잠긴 사항이 예전 줄로 흔들려도 켜지 않는다
+    plan = [ANS3(), answer_pts([("check", "1차 배포는 목요일로 정해진 것 같아요", [(1, 2)]), ("check", "담당은 백엔드 쪽으로 보임", [(3, 3), (5, 5)]), ("undecided", "점검 항목이 갈림", [(4, 4)])])]
+    c, j = fresh(agendas=(P1, A2), llm=lambda u: plan.pop(0))
+    feed(c, L4, 7000)
+    j.process()
+    more(c, j, 5, 6)
+    assert pts_of(j)[0]["status"] == DECIDED and pts_of(j)[0]["needsCheck"] is False and j.info()["contested"] == 0
+    # 예외: 잠근 결정의 근거 줄이 바뀌거나 빠지면 예전 줄만 근거여도 켠다
+    c, j = locked(answer("undecided", "배포는 아직 정해지지 않았어요", [(1, 1)]))
+    feed(c, [], 9000, edits=[{"id": 2, "rev": 1, "text": "배포 동의 못 해요", "text_marked": "배포 동의 못 해요"}])
+    assert j.process() == 1 and need(j) is True, "근거 줄의 글이 바뀌면 켠다"
+    c, j = locked(answer("undecided", "배포는 아직 정해지지 않았어요", [(1, 1)]))
+    c.apply_corrections([{"seq": 2, "agenda_id": "a2", "rev": 1}])
+    assert j.process() == 1 and need(j) is True, "근거 줄이 다른 안건으로 옮겨 가면 켠다"
+    # 근거가 아닌 예전 줄의 글이 바뀌면, 바뀐 줄을 근거로 할 때만 새 말로 보고 켠다
+    for ev, want in (([(3, 3)], True), ([(1, 2)], False)):
+        plan = [answer("decided", "배포는 목요일", [(1, 2)]), answer("undecided", "배포는 아직 정해지지 않았어요", ev)]
+        c, j = fresh(llm=lambda u: plan.pop(0))
+        feed(c, LK + [ln(3, 8000, "배포 얘기 끝")], 9000)
+        j.process()
+        feed(c, [], 10000, edits=[{"id": 3, "rev": 1, "text": "배포 목요일은 안 돼요", "text_marked": "배포 목요일은 안 돼요"}])
+        assert j.process() == 1 and need(j) is want, (ev, want)
+    # 모델에 보낸 뒤 응답을 기다리는 동안 들어온 줄은 잠글 때 본 줄이 아니다
+    later = [ln(3, 8000, "배포 목요일은 안 될 것 같아요")]
+    plan = [answer("decided", "배포는 목요일", [(1, 2)]), answer("undecided", "배포를 다시 정하자는 말이 나왔어요", [(3, 3)])]
+
+    def slow(u):
+        if later:
+            feed(c, [later.pop()], 9000)
+        return plan.pop(0)
+    c, j = fresh(llm=slow)
+    feed(c, LK, 5000)
+    assert j.process() == 1 and need(j) is False and j.process() == 1 and need(j) is True
+    # AUTO 로 풀고 다시 잠그면 그때의 줄이 새 기준이다
+    c, j = locked(answer("decided", "배포는 목요일", [(1, 2)]), answer("undecided", "배포는 아직 정해지지 않았어요", [(3, 3)]),
+                  answer("undecided", "배포를 다시 정하자는 말이 나왔어요", [(5, 5)]))
+    j.apply_status_edits([{"agenda_id": "a1", "point_id": "@1", "status": AUTO, "rev": 1}])
+    feed(c, [ln(3, 8000, "배포 장비는 뭘 쓰죠")], 9000)
+    assert j.process() == 1 and need(j) is False
+    feed(c, [ln(4, 12000, "배포 장비는 있어요")], 13000)
+    assert j.process() == 1 and need(j) is False, "다시 잠글 때 있던 줄(3)은 새 줄이 아니다"
+    feed(c, [ln(5, 14000, "배포 다시 정해요")], 15000)
+    assert j.process() == 1 and need(j) is True
 
     # 22) 사용자가 상태를 정하면 정한 직후의 결정 내용과 근거도 고정한다. AUTO 는 사용자 흔적을 모두 지운다
     def judged(verdict, text, ev):

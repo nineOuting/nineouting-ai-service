@@ -3,6 +3,7 @@
   .venv/bin/python -m rag.eval_chat rag/tests/fixtures/chat_eval_two_meetings.json --dry-run     AI 없이 점검·고치기 전 순위
   .venv/bin/python -m rag.eval_chat rag/tests/fixtures/chat_eval_two_meetings.json --runs 10     실제 AI. 호출마다 요금
   .venv/bin/python -m rag.eval_chat --summary data/eval/chat/chat_eval_two_meetings-20261112-150000
+  .venv/bin/python -m rag.eval_chat rag/tests/fixtures/chat_eval_two_meetings.json --summary data/eval/chat/...   사례 파일의 allowList 로 모양을 셈
   .venv/bin/python -m rag.eval_chat rag/tests/fixtures/chat_eval_live_summary.json --runs 1 --no-summary   실시간 요약을 빼고 (전후 비교)
 
 판마다 사례마다: 서버와 같은 함수로 질문을 고쳐 쓰고(rewrite_query) → 진행 중 회의 근거(live_evidence·summary_evidence, 서버와 같음)
@@ -37,8 +38,11 @@ AI 는 서버와 같은 설정이다 (RAG_LLM_*, 환경변수가 없으면 저�
   receivedAt 문서마다 (첨부 자료). 사례 파일 맨 위 "receivedAtAll" 이 있으면 모든 첨부 자료에 그 값을 쓴다
   mustSay    묶음마다 그중 한 말이 답에 있어야 한다 (묶음끼리는 모두)
   mustNotSay 답에 있으면 틀린 말
+  allowList  true 면 답에 목록을 써도 된다 (할 일을 묻는 질문, SCRUM-485). 없으면 목록을 쓰면 모양 어긋남
   맞음       상태가 expect 와 같고(목록이면 그중 하나), answered 이면 gold 가 있을 때 그중 하나 이상을 근거로 쓰고
              basis 가 있으면 같고, mustSay·mustNotSay 를 지킴
+  모양       answered 답만 따로 센다 (맞음과 섞지 않음, SCRUM-485). 근거 번호·[일반]을 지운 글에서
+             목록 줄(- * • 1.)과 제목 줄이 없고(allowList 사례는 목록 LIST_MAX 줄까지), 목록 밖 문장이 SENTENCE_MAX 개 이하
 """
 import argparse
 import json
@@ -65,6 +69,12 @@ EXPECTS = ("answered", "no_result")
 BASES = ("sources", "general", "mixed")
 DEFAULT_NOW = "2026-11-12T15:40:00+09:00"
 LIVE_KEY = "LIVE"
+SENTENCE_MAX = 3                                         # 줄글 2~3문장 (SCRUM-485)
+LIST_MAX = 5                                             # 할 일 목록 줄 수 상한
+MARK_RE = re.compile(r"\[(?:\d+|일반)\]")
+LIST_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+HEADING_RE = re.compile(r"^\s*(?:#+\s|\*\*[^*]+\*\*\s*:?\s*$)")
+SENTENCE_END_RE = re.compile(r"[.?!](?=\s|$)")           # "3.1:1" 처럼 뒤에 글이 붙은 점은 문장 끝이 아님
 
 
 class CaseError(ValueError):
@@ -176,6 +186,8 @@ def check_case(chunks, c, live_texts=()) -> list[str]:
     for i, t in enumerate(c.get("history", [])):
         if t.get("role") not in ("user", "assistant") or not isinstance(t.get("text"), str):
             problems.append(f"{c['id']}: history[{i}] 모양이 틀림")
+    if not isinstance(c.get("allowList", False), bool):
+        problems.append(f"{c['id']}: allowList 는 true 또는 false")
     return problems
 
 
@@ -223,12 +235,34 @@ def says(text, word) -> bool:
     return word in text
 
 
+def shape(text, allow_list=False) -> dict:
+    """답 모양 (SCRUM-485). 근거 번호·[일반]을 지운 글에서 목록 줄·제목 줄·목록 밖 문장 수·글자 수(공백 하나로 줄임)를 센다.
+    bad 가 비면 모양이 맞다."""
+    lines = [x for x in MARK_RE.sub("", text or "").splitlines() if x.strip()]
+    items = [x for x in lines if LIST_RE.match(x)]
+    heads = [x for x in lines if HEADING_RE.match(x)]
+    prose = " ".join(x.strip() for x in lines if not LIST_RE.match(x) and not HEADING_RE.match(x))
+    sentences = sum(1 for p in SENTENCE_END_RE.split(prose) if p.strip())
+    bad = []
+    if items and not allow_list:
+        bad.append(f"목록 {len(items)}줄")
+    elif len(items) > LIST_MAX:
+        bad.append(f"목록 {len(items)}줄 (최대 {LIST_MAX})")
+    if heads:
+        bad.append(f"제목 {len(heads)}줄")
+    if sentences > SENTENCE_MAX:
+        bad.append(f"{sentences}문장")
+    return {"listLines": len(items), "headings": len(heads), "sentences": sentences,
+            "chars": len(re.sub(r"\s+", " ", " ".join(lines)).strip()), "bad": bad}
+
+
 def score(c, text, status, refs, gold_refs, basis=None) -> dict:
     s = {"status": status, "basis": basis, "refs": refs, "goldCited": sorted(set(refs) & set(gold_refs)),
          "missingSay": [], "badSay": [], "needGold": bool(c.get("gold"))}
     if status == "answered":
         s["missingSay"] = [g for g in c.get("mustSay", []) if not any(says(text, w) for w in g)]
         s["badSay"] = [w for w in c.get("mustNotSay", []) if says(text, w)]
+        s["shape"] = shape(text, c.get("allowList", False))
     s["badBasis"] = status == "answered" and c.get("basis") is not None and basis != c["basis"]
     s["ok"] = (status in expects(c) and not s["missingSay"] and not s["badSay"] and not s["badBasis"]
                and (status != "answered" or not c.get("gold") or bool(s["goldCited"])))
@@ -242,7 +276,8 @@ def run_case(case, index, llm, runs, prompts, out_dir, timeout_s, rewrite_timeou
     base = {c["id"]: index.ranks(c, index.order(c["q"])) for c in case["cases"]}
     meta = {"about": case.get("about"), "live": case.get("live"), "noSummary": bool(case.get("noSummaryAll")), "model": f"{rec.name}/{rec.model}", "runs": runs,
             "prompts": [prompts.chat.version, prompts.rewrite.version], "embedModel": index.embedder.model_id,
-            "baseRanks": base, "startedAt": datetime.now().isoformat(timespec="seconds")}
+            "baseRanks": base, "allowList": [c["id"] for c in case["cases"] if c.get("allowList")],
+            "startedAt": datetime.now().isoformat(timespec="seconds")}
     (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     with open(out_dir / "runs.jsonl", "w", encoding="utf-8") as out:
         for n in range(1, runs + 1):
@@ -285,14 +320,23 @@ def _one(c, index, rec, prompts, n, timeout_s, rewrite_timeout_s) -> dict:
 
 
 # ---------- 요약 ----------
-def summarize(out_dir: Path) -> str:
+def shape_of(r, allow_ids) -> dict | None:
+    """answered 답의 모양. 모양 채점 전에 저장한 결과는 답 글로 다시 센다 (allow_ids 는 목록을 허용하는 사례 id)."""
+    if r["score"].get("status") != "answered":
+        return None
+    return r["score"].get("shape") or shape(r.get("text"), r["case"] in allow_ids)
+
+
+def summarize(out_dir: Path, allow_ids=None) -> str:
+    """allow_ids 를 주면 meta 의 allowList 대신 쓴다 (allowList 칸이 생기기 전에 저장한 결과)."""
     meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
     rows = [json.loads(x) for x in (out_dir / "runs.jsonl").read_text(encoding="utf-8").splitlines() if x]
     base = meta["baseRanks"]
+    allow = set(meta.get("allowList", []) if allow_ids is None else allow_ids)
     out = [f"모델 {meta['model']} / 지시문 {' · '.join(meta['prompts'])} / {meta['runs']}판", "",
-           "| 사례 | 고치기 전 순위 | 고친 뒤 상위 5 안 (판) | 고친 질문 (첫 판) | 답 맞음 | answered / no_result / failed "
-           "| 근거 종류 (sources / general / mixed) |",
-           "|---|---|---|---|---|---|---|"]
+           "| 사례 | 고치기 전 순위 | 고친 뒤 상위 5 안 (판) | 고친 질문 (첫 판) | 답 맞음 | 모양 맞음 (answered 중) "
+           "| answered / no_result / failed | 근거 종류 (sources / general / mixed) |",
+           "|---|---|---|---|---|---|---|---|"]
     groups = {}
     for r in rows:
         groups.setdefault(r["case"], []).append(r)
@@ -302,10 +346,24 @@ def summarize(out_dir: Path) -> str:
         hits = sum(hit(r["ranks"]) for r in rs) if b else None
         first = rs[0]["rewrite"]
         shown = first["query"] if first["state"] == "ok" else f"({first['state']})"
-        out.append(f"| {cid} | {', '.join(map(str, b)) or '-'} | {'-' if hits is None else f'{hits}/{len(rs)}'} | "
+        shapes = [x for x in (shape_of(r, allow) for r in rs) if x is not None]
+        out.append(f"| {cid}{' (목록 허용)' if cid in allow else ''} | {', '.join(map(str, b)) or '-'} | "
+                   f"{'-' if hits is None else f'{hits}/{len(rs)}'} | "
                    f"{shown} | {sum(r['score']['ok'] for r in rs)}/{len(rs)} | "
+                   f"{sum(not x['bad'] for x in shapes)}/{len(shapes)} | "
                    f"{st.count('answered')} / {st.count('no_result')} / {st.count('failed')} | "
                    f"{' / '.join(str(sum(r['score'].get('basis') == b for r in rs)) for b in BASES)} |")
+    shaped = [(r, shape_of(r, allow)) for r in rows]
+    shaped = [(r, x) for r, x in shaped if x is not None]
+    if shaped:
+        xs = [x for _, x in shaped]
+        chars = [x["chars"] for x in xs]
+        out += ["", "| 답 모양 (answered) | 값 |", "|---|---|",
+                f"| 모양 맞음 | {sum(not x['bad'] for x in xs)}/{len(xs)} |",
+                f"| 목록을 쓴 답 (허용 사례 포함) | {sum(x['listLines'] > 0 for x in xs)} |",
+                f"| {SENTENCE_MAX}문장 넘은 답 | {sum(x['sentences'] > SENTENCE_MAX for x in xs)} |",
+                f"| 문장 수 중앙 / 최대 | {statistics.median(x['sentences'] for x in xs):g} / {max(x['sentences'] for x in xs)} |",
+                f"| 글자 수 중앙 / 평균 / 최대 | {statistics.median(chars):g} / {statistics.mean(chars):.0f} / {max(chars)} |"]
     graded = [r for r in rows if base.get(r["case"])]
     if graded:
         cases = {r["case"] for r in graded}
@@ -327,6 +385,8 @@ def summarize(out_dir: Path) -> str:
                    f"{max(secs):.1f} | {tin:.0f} / {tout:.0f} |")
     misses = [f"- {r['case']} {r['run']}판: {_why(r['score'])}" for r in rows if not r["score"]["ok"]]
     out += ["", "틀린 것:", *(misses or ["- 없음"])]
+    off = [f"- {r['case']} {r['run']}판: {', '.join(x['bad'])}" for r, x in shaped if x["bad"]]
+    out += ["", "모양 어긋남:", *(off or ["- 없음"])]
     return "\n".join(out)
 
 
@@ -376,10 +436,14 @@ def main(argv=None):
     p.add_argument("--rewrite-timeout", type=float, default=Budget().rewrite_s)
     p.add_argument("--dry-run", action="store_true", help="AI 없이 사례 점검과 고치기 전 순위만 본다")
     p.add_argument("--no-summary", action="store_true", help="모든 사례에서 실시간 요약을 넘기지 않는다 (전후 비교)")
-    p.add_argument("--summary", type=Path, metavar="결과폴더", help="저장된 결과로 요약만 다시 낸다")
+    p.add_argument("--summary", type=Path, metavar="결과폴더",
+                   help="저장된 결과로 요약만 다시 낸다. 사례 파일을 같이 주면 그 파일의 allowList 로 모양을 센다")
     args = p.parse_args(argv)
     if args.summary:
-        print(summarize(args.summary))
+        allow = None
+        if args.case:
+            allow = [c["id"] for c in json.loads(args.case.read_text(encoding="utf-8"))["cases"] if c.get("allowList")]
+        print(summarize(args.summary, allow))
         return
     if not args.case:
         p.error("사례 파일이 필요함")

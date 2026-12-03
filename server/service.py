@@ -284,6 +284,46 @@ def coalesce_from_env(env=None):
     return n
 
 
+IDLE_FLUSH_MAX_SEC = 600
+
+
+def idle_flush_from_env(env=None):
+    """환경변수 AGENDA_IDLE_FLUSH_SEC -> 조용할 때 안건 쪽 대기를 건너뛰고 한 번 처리하기까지의 초. 기본 0(꺼짐, 예전 동작).
+    켜면 (1) 줄 묶음이 이 시간 동안 안 오고 대기 중인 줄이 있을 때, (2) pause 알림을 받았을 때, 분류·상태·요약의 대기를 건너뛰고 한 번 처리한다.
+    시계는 실제 시간이다(음성 시간이 아니라). 같은 상태에서는 한 번만 하고, 새 일감이 오면 다시 할 수 있다."""
+    env = os.environ if env is None else env
+    v = (env.get("AGENDA_IDLE_FLUSH_SEC") or "").strip()
+    if not v:
+        return 0
+    try:
+        n = int(v)
+    except ValueError:
+        raise ConfigError(f"AGENDA_IDLE_FLUSH_SEC 는 0~{IDLE_FLUSH_MAX_SEC} 의 정수여야 함: {v}")
+    if not 0 <= n <= IDLE_FLUSH_MAX_SEC:
+        raise ConfigError(f"AGENDA_IDLE_FLUSH_SEC 는 0~{IDLE_FLUSH_MAX_SEC} 의 정수여야 함: {v}")
+    return n
+
+
+WORKER_REST_MAX_SEC = 86400
+
+
+def worker_rest_from_env(env=None):
+    """환경변수 MEETING_WORKER_REST_SEC -> 회의에 일감이 이만큼(초) 없으면 일꾼 스레드를 쉬게 한다. 기본 0(꺼짐, 예전 동작).
+    end 없이 조용해진 회의의 스레드가 서버를 다시 띄울 때까지 남지 않게 한다. 회의 상태는 지우지 않으므로 다음 일감이 오면 일꾼을 다시 띄워 이어서 처리한다.
+    상태까지 지우지 않는 이유: 오래 쉰 회의에 줄 없이 end 만 오면 줄을 다시 받을 기회가 없어 빈 결과가 마지막 값으로 나간다."""
+    env = os.environ if env is None else env
+    v = (env.get("MEETING_WORKER_REST_SEC") or "").strip()
+    if not v:
+        return 0
+    try:
+        n = int(v)
+    except ValueError:
+        raise ConfigError(f"MEETING_WORKER_REST_SEC 는 0~{WORKER_REST_MAX_SEC} 의 정수여야 함: {v}")
+    if not 0 <= n <= WORKER_REST_MAX_SEC:
+        raise ConfigError(f"MEETING_WORKER_REST_SEC 는 0~{WORKER_REST_MAX_SEC} 의 정수여야 함: {v}")
+    return n
+
+
 CALL_LIMIT_MAX = 1000
 
 
@@ -383,6 +423,9 @@ class MeetingState:
         self.err_lock = threading.Lock()     # 단계를 동시에 돌릴 때 errors 를 안전하게 올린다
         self.version = 0                    # 백엔드로 보낸 요약의 마지막 version
         self.last_sig = None                # 마지막으로 보낸 요약의 내용 (같으면 다시 보내지 않음)
+        self.idle_done = False              # 지금 상태에서 조용한 때 처리를 이미 했나 (새 일감이 오면 다시 False)
+        self.idle_flushes = 0               # 조용하거나 일시정지라 대기를 건너뛴 횟수 (상태 조회용)
+        self.worker_rests = 0               # 일감이 없어 일꾼이 쉬러 간 횟수 (상태 조회용)
 
 
 class Registry:
@@ -390,7 +433,7 @@ class Registry:
                  summarize_cfg=None, summarize_llm=None, status_cfg=None, status_llm=None,
                  opinion_cfg=None, opinion_llm=None, todo_cfg=None, todo_llm=None, offtopic_cfg=None, offtopic_llm=None,
                  parallel=None, coalesce_max=None, terms_cfg=None, terms_llm=None, terms_glossary=None,
-                 retain_sec=None, clock=None, call_limit=None):
+                 retain_sec=None, clock=None, call_limit=None, idle_flush_sec=None, worker_rest_sec=None):
         self.cfg = cfg
         self.llm = llm                      # 시험용: 모델 호출 대신 쓸 함수
         self.publisher = publisher
@@ -423,6 +466,8 @@ class Registry:
         self.meetings = {}
         self.retain_sec = retain_from_env(self.env) if retain_sec is None else int(retain_sec)   # 끝난 회의를 남겨 두는 시간 (0 이면 정리 안 함)
         self.clock = clock or time.monotonic
+        self.idle_flush_sec = idle_flush_from_env(self.env) if idle_flush_sec is None else idle_flush_sec   # 조용하거나 일시정지면 이 초 뒤 대기를 건너뛴다 (0 이면 끔)
+        self.worker_rest_sec = worker_rest_from_env(self.env) if worker_rest_sec is None else worker_rest_sec   # 일감이 이 초 동안 없으면 일꾼을 쉬게 한다 (0 이면 끔)
         self.evicted = {}                   # 정리한 회의 번호 -> 정리한 시각. 번호만 남긴다 (상한 EVICTED_MAX 개)
         self.lock = threading.Lock()
 
@@ -527,6 +572,9 @@ class Registry:
                 m.status = "running"
             elif name == "pause":
                 m.status = "paused"
+                if self.idle_flush_sec:                          # 일시정지하면 기다리던 줄을 바로 처리한다 (다음 줄이 안 온다)
+                    m.queue.put(("idle", None))
+                    self._ensure_worker(m)
             elif name == "end":
                 m.status = "ended"
                 m.queue.put(("end", ev))
@@ -558,8 +606,7 @@ class Registry:
             return {"accepted": True, "result": "stale"}        # 명단도 같은 version 으로 거르므로 함께 무시한다
         if a["attendees"] is not None:                          # 선택 필드. 없으면 이전 명단을 그대로 둔다
             m.todos.set_roster(a["attendees"])
-        m.queue.put(("tick", None))                             # 모아 둔 줄을 분류하고, 안건 삭제로 바뀐 줄을 내보낸다
-        self._ensure_worker(m)
+        self._put(m, ("tick", None))  # 모아 둔 줄을 분류하고, 안건 삭제로 바뀐 줄을 내보낸다
         return {"accepted": True, "result": "accepted", "version": a["version"]}
 
     def receive_corrections(self, path_meeting_id, msg):
@@ -574,8 +621,7 @@ class Registry:
         applied = m.classifier.apply_corrections(c["corrections"])
         log.info("고친 분류 수신 meeting=%s corrections=%s applied=%s", m.meeting_id, len(c["corrections"]), applied)
         if applied:
-            m.queue.put(("tick", None))
-            self._ensure_worker(m)
+            self._put(m, ("tick", None))
         return {"accepted": True, "result": "accepted" if applied else "stale", "applied": applied}
 
     def receive_summary_edits(self, path_meeting_id, msg):
@@ -589,8 +635,7 @@ class Registry:
                 return {"accepted": False, "result": "ignored", "reason": "ended"}
         r = m.agenda_summarizer.apply_edits(e["edits"])
         if r["applied"]:
-            m.queue.put(("tick", None))                         # 고친 안건은 기다리지 않고 다음 주기에 다시 요약한다
-            self._ensure_worker(m)
+            self._put(m, ("tick", None))  # 고친 안건은 기다리지 않고 다음 주기에 다시 요약한다
         return {"accepted": True, "result": "accepted" if r["applied"] else "stale", "applied": r["applied"], "ignored": r["ignored"]}
 
     def receive_decision_edits(self, path_meeting_id, msg):
@@ -604,8 +649,7 @@ class Registry:
                 return {"accepted": False, "result": "ignored", "reason": "ended"}
         r = m.status_judge.apply_edits(e["edits"])
         if r["applied"]:
-            m.queue.put(("tick", None))                         # 고친 안건은 기다리지 않고 다음 주기에 다시 판정한다
-            self._ensure_worker(m)
+            self._put(m, ("tick", None))  # 고친 안건은 기다리지 않고 다음 주기에 다시 판정한다
         return {"accepted": True, "result": "accepted" if r["applied"] else "stale", "applied": r["applied"], "ignored": r["ignored"]}
 
     def receive_status_edits(self, path_meeting_id, msg):
@@ -619,8 +663,7 @@ class Registry:
                 return {"accepted": False, "result": "ignored", "reason": "ended"}
         r = m.status_judge.apply_status_edits(e["edits"])
         if r["applied"]:
-            m.queue.put(("tick", None))                         # 바뀐 안건은 기다리지 않고 다음 주기에 바로 보드에 반영한다
-            self._ensure_worker(m)
+            self._put(m, ("tick", None))  # 바뀐 안건은 기다리지 않고 다음 주기에 바로 보드에 반영한다
         return {"accepted": True, "result": "accepted" if r["applied"] else "stale", "applied": r["applied"], "ignored": r["ignored"]}
 
     def receive_item_edits(self, path_meeting_id, msg):
@@ -640,8 +683,7 @@ class Registry:
                 applied += r["applied"]
                 ignored += r["ignored"]
         if applied:
-            m.queue.put(("tick", None))                         # 고친 안건은 기다리지 않고 다음 주기에 다시 처리한다
-            self._ensure_worker(m)
+            self._put(m, ("tick", None))  # 고친 안건은 기다리지 않고 다음 주기에 다시 처리한다
         return {"accepted": True, "result": "accepted" if applied else "stale", "applied": applied, "ignored": ignored}
 
     def receive_offtopic_action(self, path_meeting_id, msg):
@@ -655,8 +697,7 @@ class Registry:
                 return {"accepted": False, "result": "ignored", "reason": "ended"}
         r = m.offtopic.dismiss(a["rev"], at_ms=a["at_ms"])
         if r == "applied":
-            m.queue.put(("tick", None))                         # 다음 주기에 제안을 거두는 보드를 보낸다
-            self._ensure_worker(m)
+            self._put(m, ("tick", None))  # 다음 주기에 제안을 거두는 보드를 보낸다
         return {"accepted": True, "result": {"applied": "accepted", "stale": "stale", "not_active": "not_active"}[r], "applied": r == "applied"}
 
     def receive_end_request(self, path_meeting_id, msg):
@@ -670,8 +711,7 @@ class Registry:
                 return {"accepted": False, "result": "ignored", "reason": "ended"}
         r = m.leftover.request(a["action"], a["rev"])
         if r == "applied":
-            m.queue.put(("flush", None))                        # 앞서 받은 줄을 모두 처리한 뒤, 대기를 건너뛰고 한 번 더 돌려 보드를 보낸다
-            self._ensure_worker(m)
+            self._put(m, ("flush", None))  # 앞서 받은 줄을 모두 처리한 뒤, 대기를 건너뛰고 한 번 더 돌려 보드를 보낸다
         return {"accepted": True, "result": {"applied": "accepted", "stale": "stale", "not_active": "not_active"}[r], "applied": r == "applied"}
 
     @staticmethod
@@ -686,15 +726,38 @@ class Registry:
         return None
 
     # ---------------- 뒤에서 처리 ----------------
+    def _put(self, m, item):
+        """일감을 넣고 일꾼을 깨운다. 일꾼은 같은 락 안에서 '대기열이 비었나'를 보고 쉬러 가므로, 락 없이 넣으면 일감이 남은 채 일꾼이 사라질 수 있다."""
+        with m.lock:
+            m.queue.put(item)
+            self._ensure_worker(m)
+
     def _ensure_worker(self, m):
+        """일꾼이 없으면 띄운다. m.lock 안에서 부른다."""
         if m.worker is None or not m.worker.is_alive():
             m.worker = threading.Thread(target=self._run, args=(m,), name=f"meeting-{m.meeting_id}", daemon=True)
             m.worker.start()
 
     def _run(self, m):
         carry = None                                             # 묶음을 모으다 만난 다른 일감(종료, 틱 등). 다음 차례에 먼저 처리한다
+        waits = [s for s in (self.idle_flush_sec, self.worker_rest_sec) if s]
+        quiet_from = time.monotonic()                            # 마지막 일감을 마친 때 (실제 시간)
         while True:
-            kind, payload = carry if carry is not None else m.queue.get()
+            if carry is not None:
+                kind, payload = carry
+            else:
+                try:
+                    kind, payload = m.queue.get(timeout=min(waits, default=None))   # 둘 다 0(꺼짐)이면 기다리기만 한다
+                except queue.Empty:
+                    quiet = time.monotonic() - quiet_from
+                    # 조용함: 대기 중인 줄이 있으면 한 번 처리할 일감을 넣는다. 그때까지는 쉬러 가지 않는다
+                    if self.idle_flush_sec and not m.idle_done and m.status in ("running", "paused") and self._waiting(m):
+                        if quiet >= self.idle_flush_sec:
+                            m.queue.put(("idle", None))
+                        continue
+                    if self.worker_rest_sec and quiet >= self.worker_rest_sec and self._rest(m, "worker", m.queue):
+                        return
+                    continue
             carry = None
             batches = [payload] if kind == "batch" else []
             # 대기열에 줄 묶음이 밀려 있으면 최대 coalesce_max 개까지 모아 한 번에 처리한다. 순서는 지키므로 다른 일감을 만나면 거기서 멈춘다
@@ -734,11 +797,21 @@ class Registry:
                         self._step(m, "classify", lambda: self._classify(m, end_ms=payload["at_ms"], final=True))
                         self._agenda_steps(m, final=True)
                     self._with_live(m, "end", finish_summary, classify_and_steps)
+                elif kind == "idle":
+                    m.idle_done = True                           # 같은 상태에서 되풀이하지 않는다 (모델이 실패해도 새 줄이 올 때까지 다시 하지 않는다)
+                    if self._waiting(m):
+                        m.idle_flushes += 1
+                        log.info("조용하거나 일시정지라 대기를 건너뛰고 처리 meeting=%s", m.meeting_id)
+                        self._step(m, "classify", lambda: self._classify(m, flush=True))
+                        self._agenda_steps(m, flush=True)
                 elif kind in ("tick", "flush"):
                     flush = m.leftover.take_flush() if kind == "flush" else False   # 종료 버튼: 대기를 건너뛰고 한 번 돌린다 (AI-07)
                     self._step(m, "classify", lambda: self._classify(m, flush=flush))
                     self._agenda_steps(m, flush=flush)
             finally:
+                if kind != "idle":
+                    m.idle_done = False                          # 새 일감을 처리했다
+                quiet_from = time.monotonic()
                 for _ in range(len(batches) if kind == "batch" else 1):
                     m.queue.task_done()                              # 가져온 일감 수만큼 (다음으로 넘긴 carry 는 그때 센다)
             if kind == "end":
@@ -747,6 +820,30 @@ class Registry:
                     if carry is None and m.queue.empty():
                         m.worker = None                              # 끝난 회의의 일꾼은 쉬러 간다 (뒤늦게 일감이 오면 _ensure_worker 가 다시 띄운다)
                         return
+
+    @staticmethod
+    def _rest(m, attr, q):
+        """대기열이 비어 있으면 일꾼 자리(attr)를 비우고 True. 일감을 넣는 쪽과 같은 락이라 그 사이에 온 일감을 놓치지 않는다."""
+        with m.lock:
+            if not q.empty():
+                return False
+            setattr(m, attr, None)
+            m.worker_rests += 1
+        log.info("일감이 없어 일꾼이 쉼 meeting=%s worker=%s", m.meeting_id, attr)
+        return True
+
+    @staticmethod
+    def _waiting(m):
+        """안건 쪽에서 기다리는 줄이 있는가: 아직 분류하지 않은 줄(분류기), 새 줄 1개라 미룬 상태 판정·안건 요약."""
+        c = m.classifier
+        with c.lock:
+            if c.pending and c.agendas and not c.halted:
+                return True
+        for part in (m.status_judge, m.agenda_summarizer):
+            with part.lock:
+                if any(st.get("wait_since") is not None for st in part.ag.values()):
+                    return True
+        return False
 
     @staticmethod
     def _each(fn, items):
@@ -872,9 +969,14 @@ class Registry:
     def _run_terms(self, m):
         """용어 전용 일꾼. 안건 분류·안건 단계와 대기열이 따로라서, 그쪽 모델 호출이나 밀린 묶음을 기다리지 않는다.
         밀린 줄 묶음은 모두 넣은 뒤 한 번에 처리한다. 순서: 용어집 길(모델 없음) -> 보내기 -> 모델 길 -> 보내기.
-        회의 끝(end)을 만나면 마지막 줄까지 용어집 길로만 보고 final 로 한 번 보낸다."""
+        회의 끝(end)을 만나면 마지막 줄까지 용어집 길로만 보고 final 로 한 번 보낸 뒤 쉬러 간다 (쉬지 않으면 회의를 정리해도 스레드와 상태가 남는다)."""
         while True:
-            items = [m.terms_queue.get()]
+            try:
+                items = [m.terms_queue.get(timeout=self.worker_rest_sec or None)]   # 0(꺼짐)이면 기다리기만 한다
+            except queue.Empty:
+                if self._rest(m, "terms_worker", m.terms_queue):
+                    return
+                continue
             while items[-1][0] == "batch":
                 try:
                     items.append(m.terms_queue.get_nowait())
@@ -896,6 +998,11 @@ class Registry:
             finally:
                 for _ in items:
                     m.terms_queue.task_done()
+            if end is not None:
+                with m.lock:
+                    if m.terms_queue.empty():
+                        m.terms_worker = None                    # 뒤늦게 일감이 오면 _ensure_terms_worker 가 다시 띄운다
+                        return
 
     @staticmethod
     def _raise_first(err):
@@ -977,6 +1084,8 @@ class Registry:
                 "warnings": m.warnings,
                 "errors": m.errors,
                 "queued": m.queue.qsize(),
+                "idleFlushes": m.idle_flushes,
+                "workerRests": m.worker_rests,
                 "llmCalls": m.summarizer.calls,
                 "provider": self.cfg.provider,
                 "summaryVersion": m.version,

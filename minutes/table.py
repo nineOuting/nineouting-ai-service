@@ -8,6 +8,9 @@
                     열 이름을 사용자가 모두 정한 표는 빈 행·내용 없는 행을 허용한다 (열이 재료와 맞지 않으면 AI 가 채울 수 없으므로)
   다시 시키기       배치와 같다 (placement.ask)
 
+  번호 열          열 이름이 No·번호·순번 같은 번호 열(NUMBER_COLUMNS)이면 칸 값을 검사하지 않고, 줄을 만들 때 코드가 행 순서대로
+                    1부터 채운다 (numbered, SCRUM-487). 칸 값은 조각에 있는 글만 받으므로 AI 는 번호를 넣을 수 없어 비워 왔다
+
 배치와 한 번에 하지 않는 것은 실제 요약으로 맞춰 둔 배치 품질을 흔들지 않기 위해서다.
 칸 값은 조각을 그대로 쓰거나 잘라 쓴 글만 받는다 (띄어쓰기 차이는 허용). 바꿔 쓴 글이나 조각에 없는 숫자·이름을 막기 위해서다.
 행의 순서와 근거·표시·출처는 코드가 재료에서 정한다 (lines.py). 검사 오류 글에는 칸 값이 들어가므로 AI 에게만 보내고 로그에 남기지 않는다.
@@ -23,6 +26,21 @@ MAX_COLUMN_NAME = 30
 _SPACE = re.compile(r"\s+")
 _QUOTED = re.compile(r"「([^」]*)」")
 LABEL_PARTS = ("안건", "종류", "표시")     # 내용이 아닌 조각. 이것만으로 된 행은 내용이 없다
+NUMBER_COLUMNS = {"no", "#", "번호", "순번", "연번", "일련번호", "num", "number"}   # 공백·마침표를 떼고 소문자로 맞춘 열 이름
+_NUMBER_NOISE = re.compile(r"[\s.]+")
+
+
+def is_number_column(name) -> bool:
+    """번호 열인가 ("No.", "NO", " 번호 ", "#"). "순서" 는 글이 들어갈 수도 있어 넣지 않는다."""
+    return isinstance(name, str) and _NUMBER_NOISE.sub("", name).lower() in NUMBER_COLUMNS
+
+
+def numbered(columns, rows: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    """번호 열 칸에 행 순서대로 1부터 넣는다. 번호 열이 없으면 그대로."""
+    cols = [i for i, name in enumerate(columns) if is_number_column(name)]
+    if not cols:
+        return [tuple(r) for r in rows]
+    return [tuple(str(n) if i in cols else c for i, c in enumerate(r)) for n, r in enumerate(rows, 1)]
 
 
 def build_user(field: Field, materials: list[Material], problems: list[str] = ()) -> str:
@@ -124,6 +142,9 @@ def _row_problems(m: Material, cells: list, names: list, allow_empty: bool = Fal
         return [f"{m.ref}의 칸이 {len(names)}개가 아니라 {len(cells)}개임"]
     if any(not isinstance(c, str) for c in cells):
         return [f"{m.ref}의 칸 값이 모두 글이어야 함"]
+    numbers = {i for i, name in enumerate(names) if is_number_column(name)}     # 코드가 채우므로 무엇이 와도 보지 않는다
+    cells = [c for i, c in enumerate(cells) if i not in numbers]
+    names = [n for i, n in enumerate(names) if i not in numbers]
     if not allow_empty and not any(c.strip() for c in cells):
         return [f"{m.ref}의 칸이 모두 비었음"]
     problems = []

@@ -276,13 +276,28 @@ TODO_TABLE = {"columns": ["안건", "할 일", "담당", "기한"], "rows": [
 ]}
 
 
-def test_표_필드에_놓인_재료는_다듬지_않는다(body):
+def _todo_table_body(body):
     body["template"] = {"fields": [{"title": t, "type": "table" if t == "할 일" else "text", "aiFill": True}
                                    for t in ["안건별 논의", "결정 사항", "미결 안건", "할 일"]]}
+    return body
+
+
+def test_표_필드에_놓인_재료도_표_채우기_전에_다듬는다(body):
+    """SCRUM-487 (QA 138): 표 칸에 요약 원문이 그대로 들어가 발언을 나열한 것처럼 보였다. 전에는 글 필드만 다듬었다."""
     llm = ScriptLLM(GOOD, TODO_TABLE, polishes=[GOOD_LINES])
-    make_draft(body, llm)
+    result = make_draft(_todo_table_body(body), llm)
     sent = llm.polish_calls[0][1]
-    assert "m4 " not in sent and "m10 " not in sent and "m1 " in sent
+    assert "m4 " in sent and "m10 " in sent and "m1 " in sent
+    table_input = llm.calls[-1][1]                                  # 표 채우기는 다듬은 글을 받는다
+    assert "  할 일: QA 일정표 공유하기\n" in table_input and "  담당자: 김철수\n" in table_input
+    assert result["status"] == SUCCEEDED
+
+
+def test_다듬기가_실패하면_표는_원문으로_채운다(body):
+    llm = ScriptLLM(GOOD, TODO_TABLE, polishes=[LLMTimeout("시간 초과")])
+    result = make_draft(_todo_table_body(body), llm)
+    assert result["status"] == SUCCEEDED
+    assert "  할 일: QA 일정표 공유\n" in llm.calls[-1][1]
 
 
 def test_다시_배치에서는_다듬지_않고_이전_줄_글을_쓴다(body):

@@ -13,7 +13,8 @@ STT 오인식 교정 (명세 7.7): 처음 초안에서 재료를 만든 뒤 칸�
   correction=False 면 부르지 않는다 (배포 설정 MINUTES_CORRECTION=0)
   통과한 쌍 중 맞는 표기가 요청 안에 있던 것은 결과 corrections 로도 돌려준다 (명세 5.11, SCRUM-474. correction.to_send).
   교정을 끄거나, 실패하거나, 다시 배치거나, AI 를 부르지 않는 경우는 빈 목록
-문장 다듬기 (명세 7.8, SCRUM-218): 처음 초안에서 배치·표 채우기 뒤, 글 필드에 놓인 재료의 글을 회의록 문체로 맞춘다 (polish.py).
+문장 다듬기 (명세 7.8, SCRUM-218): 처음 초안에서 배치 뒤·표 채우기 전에, 칸(글·표 필드)에 놓인 재료의 글을 회의록 문체로 맞춘다 (polish.py).
+  표 칸은 다듬은 글에서 뽑는다 (SCRUM-487)
   읽은 값이 붙은 수 인용은 코드가 늘 바꾸고(①), polish=True 면 AI 가 다시 쓴 글을 코드가 검사해 통과한 줄만 쓴다(②③).
   다듬기가 실패해도 ① 의 글로 초안을 만든다. 다시 배치에서는 하지 않는다 (이전 줄 글 그대로). polish=False 면 ② 를 하지 않는다
 AI 가 채우는 표 필드 (명세 7.6): 배치 뒤 재료가 놓인 표 필드마다 AI 를 한 번 더 불러 열과 칸을 정한다 (table.py).
@@ -110,6 +111,13 @@ def make_draft(body: dict, llm, timeout_s: float = 60.0, max_retries: int = 2, p
     placement = Placement(sections={ref: ai_fields[i] for ref, i in placement.sections.items()},
                           unplaced=placement.unplaced,
                           grouping={ai_fields[i]: by for i, by in placement.grouping.items()})
+    if not previous:
+        # 표 칸도 다듬은 글에서 뽑도록 표 채우기보다 먼저 한다 (SCRUM-487. 전에는 글 필드만, 표 채우기 뒤에 했다)
+        polish_prompt = polish_prompt or load_prompt(kind=POLISH_KIND)
+        polished = polish_lines(materials, set(placement.sections), llm, timeout_s, polish_prompt, call_retries,
+                                enabled=polish, chunk=polish_chunk)
+        materials = polished.materials
+        tag += _polish_tag(polish_prompt, polished, polish) + (f" polish_chunk={polish_chunk}" if polish and polish_chunk else "")
     table_prompt = table_prompt or load_prompt(kind=TABLE_KIND)
     tables, calls, tokens_in, tokens_out, fallbacks = {}, 0, 0, 0, 0
     for i, ms in enumerate(group(len(fields), materials, placement)):
@@ -127,13 +135,6 @@ def make_draft(body: dict, llm, timeout_s: float = 60.0, max_retries: int = 2, p
     if tables:
         tag += (f" tables={len(tables)} table_prompt={table_prompt.version} table_attempts={calls}"
                 f" table_in_tokens={tokens_in} table_out_tokens={tokens_out}" + _fallback_tag(fallbacks))
-    if not previous:
-        text_refs = {ref for ref, i in placement.sections.items() if fields[i].type != TABLE}
-        polish_prompt = polish_prompt or load_prompt(kind=POLISH_KIND)
-        polished = polish_lines(materials, text_refs, llm, timeout_s, polish_prompt, call_retries, enabled=polish,
-                                chunk=polish_chunk)
-        materials = polished.materials
-        tag += _polish_tag(polish_prompt, polished, polish) + (f" polish_chunk={polish_chunk}" if polish and polish_chunk else "")
     sections, unplaced = build_sections(fields, materials, placement, v07, tables)
     unplaced = not_sent + unplaced
     lost_lines = unplaced_lines(materials, placement, previous)

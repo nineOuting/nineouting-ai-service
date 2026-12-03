@@ -183,11 +183,11 @@ def test_인용_안이든_밖이든_같은_모양으로_바꾸고_원문을_남�
     assert fixed["m7"].text == "[쿠버네티스] 설정 파일 정리 (박민수, 금요일까지)"
 
 
-def test_표_조각도_같이_바꾼다(materials):
+def test_표_조각도_줄_글과_같은_대괄호로_바꾼다(materials):
     fixed = by_ref(apply(materials, [("쿠버내티스", "쿠버네티스")]))
-    assert dict(fixed["m7"].parts)["할 일"] == "쿠버네티스(STT: 쿠버내티스) 설정 파일 정리"
-    assert dict(fixed["m2"].parts)["문장"].startswith("「쿠버네티스(STT: 쿠버내티스)」")      # 표 칸 값은 전의 모양
-    assert fixed["m2"].text.startswith("「[쿠버네티스]」")                                   # 줄 글은 대괄호
+    assert dict(fixed["m7"].parts)["할 일"] == "[쿠버네티스] 설정 파일 정리"                # SCRUM-487: 전에는 "쿠버네티스(STT: 쿠버내티스)"
+    assert dict(fixed["m2"].parts)["문장"].startswith("「[쿠버네티스]」")
+    assert fixed["m2"].text.startswith("「[쿠버네티스]」")
 
 
 def test_사람이_고친_재료와_해당_없는_재료는_그대로다(materials):

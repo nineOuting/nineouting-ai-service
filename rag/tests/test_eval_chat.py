@@ -1,8 +1,10 @@
 """챗봇 평가 도구 시험. 임베딩 모델과 AI 없이 사례 파일 점검과 채점만 본다."""
 from pathlib import Path
 
+import json
+
 from rag.eval_chat import (check_case, hit, live_all_texts, live_gold_refs, live_request, load_case, rr, says,
-                           score)
+                           score, shape, summarize)
 from rag.chat import live_evidence
 from rag.eval_search import load_chunks
 
@@ -99,3 +101,56 @@ def test_근거_종류_채점과_general_사례_점검():
     assert check_case([], c) == []
     assert any("gold 가 있음" in p for p in check_case([], {**c, "gold": [["LIVE", "x"]]}))
     assert any("basis 는" in p for p in check_case([], {**c, "basis": "other"}))
+
+
+def test_답_모양_줄글은_맞고_목록과_긴_답은_어긋남():
+    ok = shape("예산 이야기는 2번 나왔어요 [1]. 디자인 툴은 분기당 50만 원 안에서 쓰기로 했어요 [2][3]. 외주 예산은 아직 정하지 않았어요 [4].")
+    assert ok["bad"] == [] and ok["sentences"] == 3 and ok["listLines"] == 0
+    assert ok["chars"] == len("예산 이야기는 2번 나왔어요 . 디자인 툴은 분기당 50만 원 안에서 쓰기로 했어요 . 외주 예산은 아직 정하지 않았어요 .")
+    listed = shape("방금 5분 요약이에요.\n- 회의실 예약이 바뀌어요 [1].\n- 엘리베이터 점검이 있어요 [2].")
+    assert listed["bad"] == ["목록 2줄"] and listed["sentences"] == 1
+    assert shape("하나요. 둘이요. 셋이요. 넷이요.")["bad"] == ["4문장"]
+    assert shape("**정리**\n시안 대비는 3.1:1에서 4.5:1로 맞췄어요 [1].")["bad"] == ["제목 1줄"]
+    assert shape("시안 대비는 3.1:1이었는데 4.5:1로 맞췄어요 [1].")["sentences"] == 1       # 숫자 속 점은 문장 끝이 아님
+    assert shape("오늘 날짜는 12월 3일이에요 [일반]")["sentences"] == 1                       # 끝 점이 없어도 한 문장
+
+
+def test_답_모양_할_일_사례는_목록을_5줄까지_허용함():
+    five = "할 일이 5개예요.\n" + "\n".join(f"{i}. 일 {i} (한지우, 금요일) [{i}]" for i in range(1, 6))
+    assert shape(five, allow_list=True)["bad"] == [] and shape(five)["bad"] == ["목록 5줄"]
+    six = five + "\n- 일 6 [6]"
+    assert shape(six, allow_list=True)["bad"] == ["목록 6줄 (최대 5)"]
+
+
+def test_모양은_answered_만_채점하고_맞음과_섞지_않음():
+    c = {"expect": "answered", "mustSay": [["회의실"]]}
+    s = score(c, "- 회의실 예약이 바뀌어요 [1].", "answered", [1], [])
+    assert s["ok"] and s["shape"]["bad"] == ["목록 1줄"]
+    assert score({**c, "allowList": True}, "- 회의실 예약이 바뀌어요 [1].", "answered", [1], [])["shape"]["bad"] == []
+    assert "shape" not in score({"expect": "no_result"}, "", "no_result", [], [])
+    assert any("allowList" in p for p in check_case([], {"id": "X", "q": "?", "expect": "no_result", "allowList": "yes"}))
+
+
+def test_요약은_모양_칸을_내고_모양_채점_전_결과도_답_글로_다시_셈(tmp_path):
+    meta = {"model": "x/y", "prompts": ["chat-v6", "rewrite-v1"], "runs": 1, "baseRanks": {"A": [], "B": []}}
+    (tmp_path / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    rows = [{"case": "A", "run": 1, "ranks": [], "rewrite": {"query": "q", "state": "skipped", "calls": []}, "calls": [],
+             "text": "- 일 하나 [1].\n- 일 둘 [2].", "score": {"status": "answered", "ok": True}},       # shape 칸 없는 옛 결과
+            {"case": "B", "run": 1, "ranks": [], "rewrite": {"query": "q", "state": "skipped", "calls": []}, "calls": [],
+             "text": "", "score": {"status": "no_result", "ok": True}}]
+    (tmp_path / "runs.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+    old = summarize(tmp_path)
+    assert "| 모양 맞음 | 0/1 |" in old and "- A 1판: 목록 2줄" in old
+    new = summarize(tmp_path, ["A"])
+    assert "| 모양 맞음 | 1/1 |" in new and "A (목록 허용)" in new and "모양 어긋남:\n- 없음" in new
+
+
+def test_할_일_질문에만_목록을_허용함():
+    allowed = {}
+    for f in sorted((Path(__file__).parent / "fixtures").glob("chat_eval_*.json")):
+        for c in json.loads(f.read_text(encoding="utf-8"))["cases"]:
+            if c.get("allowList"):
+                allowed.setdefault(f.stem, []).append(c["id"])
+    assert allowed == {"chat_eval_live": ["L4", "L14"], "chat_eval_live_long": ["G5"],
+                       "chat_eval_project": ["P7"], "chat_eval_project_recent_upload": ["P7"],
+                       "chat_eval_two_meetings": ["C2", "C7"]}

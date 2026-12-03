@@ -148,7 +148,8 @@
      "스토어"
     ]
    ],
-   "history": []
+   "history": [],
+   "allowList": true
   }
  ]
 }

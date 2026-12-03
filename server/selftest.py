@@ -2471,6 +2471,151 @@ def test_idle_flush_failure():
     assert by_agenda(boards()[-1], 101)["summary"], "다른 단계(요약)와 보드는 계속 나간다"
 
 
+def _gone(fn, sec=5.0):
+    end = time.time() + sec
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_terms_worker_released():
+    """전사 속 용어를 켠 회의도 끝나면 용어 일꾼이 쉬고, 정리한 뒤에는 상태가 메모리에서 사라진다 (설정과 상관없이)"""
+    import gc
+    import weakref
+    from transcript_terms import TermsCfg
+    now = [0.0]
+    pub = Publisher("http://backend", sender=lambda url, p: (True, False, 200))
+    reg = Registry(cfg_from_env({}), publisher=pub, retain_sec=10, clock=lambda: now[0], terms_cfg=TermsCfg(), env={})
+    mid = "m_terms_end"
+    reg.receive_event(mid, dict(load("meeting-event-start.json"), meetingId=mid))
+    feed_empty(reg, mid, 1)
+    assert reg.wait_idle(mid)
+    m = reg.meetings[mid]
+    t = m.terms_worker
+    assert t is not None and t.is_alive(), "진행 중에는 용어 일꾼이 있다"
+    reg.receive_event(mid, dict(load("meeting-event-end.json"), meetingId=mid))
+    assert reg.wait_idle(mid) and pub.wait_idle()
+    assert _gone(lambda: m.terms_worker is None and not t.is_alive()), "끝난 회의의 용어 일꾼이 쉬지 않음"
+    assert _gone(lambda: m.ended_at is not None and m.worker is None)
+    ref = weakref.ref(m)
+    del m
+    now[0] = 100.0
+    reg.receive_event("other", dict(load("meeting-event-start.json"), meetingId="other"))
+
+    def freed():
+        gc.collect()
+        return ref() is None
+    assert mid not in reg.meetings and _gone(freed), "정리한 회의의 상태가 메모리에 남음"
+
+
+def test_worker_rest_config():
+    from .service import ConfigError, worker_rest_from_env
+    assert worker_rest_from_env({}) == 0 and worker_rest_from_env({"MEETING_WORKER_REST_SEC": " "}) == 0
+    assert worker_rest_from_env({"MEETING_WORKER_REST_SEC": " 1800 "}) == 1800 and worker_rest_from_env({"MEETING_WORKER_REST_SEC": "0"}) == 0
+    for bad in ("-1", "86401", "abc", "1.5"):
+        try:
+            worker_rest_from_env({"MEETING_WORKER_REST_SEC": bad})
+        except ConfigError as e:
+            assert "MEETING_WORKER_REST_SEC" in str(e)
+        else:
+            raise AssertionError(f"잘못된 값 {bad} 은 설정 오류여야 함")
+
+
+def test_worker_rest_off_by_default():
+    """기본(꺼짐)이면 end 없이 조용한 회의의 일꾼이 그대로 남는다 (예전 동작)"""
+    reg, path, send, boards, pub = leftover_meeting(191)
+    send([lo_line(1, "배포 일정 이야기 1번")])
+    m = reg.meetings[path]
+    t = m.worker
+    time.sleep(0.6)
+    assert reg.worker_rest_sec == 0 and m.worker is t and t.is_alive() and reg.status(path)["workerRests"] == 0
+
+
+def test_worker_rest_and_resume():
+    """켜면 end 없이 조용한 회의의 일꾼(용어 일꾼 포함)이 쉬고 상태는 남는다. 다시 줄이 오면 409 없이 이어서 처리하고, end 도 온전한 값으로 끝난다"""
+    from transcript_terms import TermsCfg
+    reg, path, send, boards, pub = leftover_meeting(192, worker_rest_sec=0.2, terms_cfg=TermsCfg())
+    plain, ppath, psend, pboards, ppub = leftover_meeting(192, terms_cfg=TermsCfg())     # 쉬지 않는 회의와 결과를 비교한다
+    m = reg.meetings[path]
+
+    def rested():
+        return m.worker is None and m.terms_worker is None
+    for s in (send, psend):
+        s([lo_line(i, f"배포 일정 이야기 {i}번") for i in (1, 2, 3)])
+    assert _gone(rested), "조용한 회의의 일꾼이 쉬지 않음"
+    assert path in reg.meetings and reg.status(path)["status"] == "running" and reg.status(path)["workerRests"] >= 2
+    for s in (send, psend):
+        s([lo_line(i, f"배포 일정 이야기 {i}번") for i in (4, 5)])
+    assert reg.status(path)["lastBatch"] == 2 and reg.status(path)["outOfOrder"] == 0
+    assert _gone(rested)
+    reg.receive_event(path, {"meetingId": 192, "event": "pause", "atMs": 30000})
+    reg.receive_event(path, {"meetingId": 192, "event": "end", "atMs": 60000})          # 쉬던 중에 줄 없이 end 만 온다
+    plain.receive_event(ppath, {"meetingId": 192, "event": "pause", "atMs": 30000})
+    plain.receive_event(ppath, {"meetingId": 192, "event": "end", "atMs": 60000})
+    assert reg.wait_idle(path) and pub.wait_idle() and plain.wait_idle(ppath) and ppub.wait_idle()
+    a, b = boards()[-1], pboards()[-1]
+
+    def no_id(board):                                                    # 항목 id 는 회의마다 새로 만드는 값이라 비교에서 뺀다
+        return [{**g, **{k: [{x: y for x, y in it.items() if x != "id"} for it in g[k]] for k in ("summary", "opinions", "todos")}}
+                for g in board["agendas"]]
+    assert no_id(a) == no_id(b) and by_agenda(a, 101)["summary"], "쉬었다 이어도 마지막 보드가 같다"
+    st = reg.status(path)
+    assert st["errors"] == 0 and st["agendaClassification"]["classified"] == 5
+    assert _gone(rested) and m.ended_at is not None
+
+
+def test_worker_rest_after_idle_flush():
+    """조용할 때 처리(AGENDA_IDLE_FLUSH_SEC)를 기다리는 줄이 있으면, 쉬는 시간이 더 짧아도 그 처리를 마친 뒤에 쉰다"""
+    reg, path, send, boards, pub = _idle_start(193, idle_flush_sec=0.6, worker_rest_sec=0.1)
+    m = reg.meetings[path]
+    assert _idle_wait(lambda: reg.status(path)["idleFlushes"] == 1), reg.status(path)
+    assert reg.wait_idle(path) and pub.wait_idle()
+    assert by_agenda(boards()[-1], 101)["status"] == "DECIDED"
+    assert _gone(lambda: m.worker is None), "처리를 마친 뒤에는 쉰다"
+
+
+def test_worker_rest_race():
+    """일꾼이 쉬러 가는 순간에 일감이 들어와도 잃지 않고, 같은 회의를 두 일꾼이 같이 처리하지 않는다"""
+    reg = Registry(cfg_from_env({}), worker_rest_sec=0.001, env={})
+    mid = "m_race"
+    reg.receive_event(mid, dict(load("meeting-event-start.json"), meetingId=mid))
+    m = reg.meetings[mid]
+    # 쉬려는 순간 대기열에 일감이 있으면 쉬지 않는다
+    stay = object()
+    m.worker = stay
+    m.queue.put(("tick", None))
+    assert reg._rest(m, "worker", m.queue) is False and m.worker is stay and m.worker_rests == 0
+    m.queue.get_nowait()
+    m.queue.task_done()
+    assert reg._rest(m, "worker", m.queue) is True and m.worker is None and m.worker_rests == 1
+    busy, seen, over, lock = [0], [0], [0], threading.Lock()
+
+    def steps(mm, final=False, flush=False):
+        with lock:
+            busy[0] += 1
+            over[0] += busy[0] > 1
+        time.sleep(0.0002)
+        with lock:
+            busy[0] -= 1
+            seen[0] += 1
+    reg._agenda_steps = steps
+    n = 400
+
+    def push(k):
+        for i in range(n):
+            reg._put(m, ("tick", None))
+            time.sleep(0.0005 + (i + k) % 5 * 0.0005)
+    threads = [threading.Thread(target=push, args=(k,)) for k in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert reg.wait_idle(mid, 20), f"처리되지 않은 일감이 남음 {m.queue.qsize()}"
+    assert seen[0] == 3 * n and over[0] == 0 and m.worker_rests > 1, (seen, over, m.worker_rests)
+
+
 def test_coalesce_config():
     from .service import coalesce_from_env
     assert coalesce_from_env({}) == 1 and coalesce_from_env({"BATCH_COALESCE_MAX": ""}) == 1
@@ -2858,6 +3003,7 @@ def main():
     test_config()
     test_flow(cap)
     test_meeting_cleanup()
+    test_terms_worker_released()
     test_duplicate_seq(cap)
     test_live_publish(cap)
     test_agenda_flow(cap)
@@ -2880,6 +3026,11 @@ def main():
     test_idle_flush_pause()
     test_idle_flush_classify_wait()
     test_idle_flush_failure()
+    test_worker_rest_config()
+    test_worker_rest_off_by_default()
+    test_worker_rest_and_resume()
+    test_worker_rest_after_idle_flush()
+    test_worker_rest_race()
     test_coalesce_config()
     test_coalesce_backlog()
     test_coalesce_isolated()
@@ -2927,7 +3078,8 @@ def main():
           "의견·할 일: 참석자 명단 받기, 고친 항목 받기, 이름 다시 맞추기, 실패 격리, "
           "주제 변경: 새 안건 제안 보드 전송, 무시와 재알림, 종료 시 거둠, 제목 실패 격리, 무시 요청 HTTP, "
           "미결 안건: 종료 버튼 목록, flush, 이어서 논의하기, 종료 시 마지막 값, 빈 목록, 실패 격리, 요청 HTTP, "
-          "오늘 회의 요약: 정리본 칸, 이월 후보 일치, 이어서 논의하기로 거둠, 종료 시 마지막 값, 실패 격리, 모델 호출 동시 수 상한)")
+          "오늘 회의 요약: 정리본 칸, 이월 후보 일치, 이어서 논의하기로 거둠, 종료 시 마지막 값, 실패 격리, 모델 호출 동시 수 상한, "
+          "조용한 회의와 끝난 회의의 일꾼 정리)")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-"""초안 문장 다듬기 (명세 7.8, SCRUM-218). 처음 초안에서 칸 배치·표 채우기 뒤, 줄을 만들기 전에 한 번 한다.
+"""초안 문장 다듬기 (명세 7.8, SCRUM-218). 처음 초안에서 칸 배치 뒤, 표 채우기와 줄 만들기 전에 한 번 한다.
+표 필드에 놓인 재료도 다듬고, 다듬은 글을 표의 내용 조각(CONTENT_PARTS)에도 넣어 표 칸이 그 글에서 뽑게 한다 (SCRUM-487).
 
 요약 글은 회의 중 화면에서 보도록 쓴 글이라 회의록 문서로는 말끝이 섞이고("~라는 말이 나옴", "~했어요"),
 숫자가 한글로 적히고 읽은 값이 따로 붙고(「십이월 사일」(12월 4일로 읽힘)), STT 불확실 표시가 제각각이다.
@@ -36,7 +37,8 @@
   실패              호출 실패, 시간 초과, 읽을 수 없는 답, 예상하지 못한 예외는 모든 줄을 ① 의 글로 간다.
                     다듬기 때문에 초안이 실패하지 않게 한다 (오인식 교정과 같음). 답에 없는 줄도 ① 의 글
 
-다듬지 않는 것: 사람이 고친 항목(edited), 다시 배치의 줄(이전 초안 글 그대로, 명세 8장), 표 필드의 재료, 넣지 못한 재료.
+다듬지 않는 것: 사람이 고친 항목(edited), 다시 배치의 줄(이전 초안 글 그대로, 명세 8장), 넣지 못한 재료.
+표의 내용 조각이 아닌 조각(담당자·기한·안건·결정할 사항 등)은 다듬지 않는다.
 끄기: MINUTES_POLISH=0 이면 ② 를 하지 않는다 (① 은 코드라 늘 한다).
 나눠 부르기: MINUTES_POLISH_CHUNK=N(5-200)이면 다듬을 줄이 N 줄을 넘을 때 N 줄씩 나눠 동시에 부른다. 호출 하나의 출력이 줄 수에 비례해
   길어져 시간 제한(MINUTES_LLM_TIMEOUT_S)에 닿는 것을 막고, 걸리는 시간을 조각 하나 수준으로 줄인다. 줄마다 따로 다시 쓰고 검사하는
@@ -344,14 +346,14 @@ def split(m: Material) -> tuple[str, str, str]:
 
 
 def targets(materials: list[Material], refs: set[str]) -> list[Material]:
-    """다듬을 재료: refs(글 필드에 놓인 재료) 가운데 사람이 고치지 않았고 요약 항목에서 온 처음 초안의 재료."""
+    """다듬을 재료: refs(칸에 놓인 재료) 가운데 사람이 고치지 않았고 요약 항목에서 온 처음 초안의 재료."""
     return [m for m in materials if m.ref in refs and not m.edited and m.sourced and m.previous is None
             and m.kind in KIND_LABELS]
 
 
 def polish(materials: list[Material], refs: set[str], llm, timeout_s: float, prompt: Prompt | None = None,
            call_retries: int = 1, enabled: bool = True, chunk: int = 0) -> Polish:
-    """refs 는 글 필드에 놓인 재료 번호. ① 은 늘 하고, enabled 면 ② ③ 을 한다. 실패해도 예외 없이 ① 의 글로 돌려준다."""
+    """refs 는 칸(글·표 필드)에 놓인 재료 번호. ① 은 늘 하고, enabled 면 ② ③ 을 한다. 실패해도 예외 없이 ① 의 글로 돌려준다."""
     chosen = targets(materials, refs)
     if not chosen:
         return Polish(list(materials))
@@ -495,13 +497,21 @@ def read_lines(data) -> tuple[dict[str, str] | None, list[str]]:
     return out, []
 
 
+CONTENT_PARTS = {"summary": "문장", "opinion": "문장", "todo": "할 일", "decision": "결정 내용",
+                 "undecided": "미결 내용", "decisionCheck": "결정 후보"}     # 다듬는 글과 같은 표 조각 (materials.py)
+
+
 def _apply(materials, parts, texts) -> list[Material]:
+    """다듬은 글을 줄 글(text)과 표의 내용 조각(CONTENT_PARTS)에 넣는다 (SCRUM-487: 표 칸도 회의록 문체).
+    조각은 다듬기 전 글과 같을 때만 바꾼다. 다르면(떼어 내기가 맞지 않은 줄 등) 조각은 그대로 둔다."""
     out = []
     for m in materials:
         if m.ref in parts:
-            head, _, tail = parts[m.ref]
+            head, body, tail = parts[m.ref]
             text = head + texts[m.ref] + tail
-            out.append(m if text == m.text else replace(m, text=text))
+            name = CONTENT_PARTS.get(m.kind)
+            new_parts = tuple((n, texts[m.ref] if n == name and v.strip() == body.strip() else v) for n, v in m.parts)
+            out.append(m if text == m.text and new_parts == m.parts else replace(m, text=text, parts=new_parts))
         else:
             out.append(m)
     return out

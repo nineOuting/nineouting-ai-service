@@ -14,7 +14,7 @@ from minutes.materials import build_materials
 from minutes.models import Field
 from minutes.placement import CHECK_FAILED, LLM_TIMEOUT, load_prompt
 from minutes.request import InvalidInput, validate_request
-from minutes.table import TABLE_KIND, build_user, check, fill
+from minutes.table import TABLE_KIND, build_user, check, fill, is_number_column, numbered
 from minutes_fakes import GOOD, ITEMS, ScriptLLM, load_request, previous_lines_of
 from shared.llm import LLMTimeout
 
@@ -360,3 +360,46 @@ def test_사용자가_채우는_표와_글_필드의_열_이름은_읽지_않는
     user_table = dict(table_field(), aiFill=False, content="| 가 |\n|---|", columnNames="아무 값")
     fields = [text_field(ITEMS[0]), dict(text_field(ITEMS[1]), columnNames=[1]), text_field(ITEMS[2]), user_table]
     validate_request(v08(load_request(), fields))
+
+
+# ---- 번호 열 (SCRUM-487, QA 138: "No." 칸이 비어 나왔다)
+
+@pytest.mark.parametrize("name", ["No.", "NO", "no", " 번호 ", "순번", "연번", "일련번호", "#", "Num", "Number", "N o ."])
+def test_번호_열_이름을_알아본다(name):
+    assert is_number_column(name)
+
+
+@pytest.mark.parametrize("name", ["순서", "항목", "No 비고", "번호표", "", None])
+def test_번호_열이_아닌_이름(name):
+    assert not is_number_column(name)
+
+
+def test_번호_열은_행_순서대로_1부터_채우고_없으면_그대로():
+    assert numbered(["No.", "내용"], [("", "가"), ("x", "나")]) == [("1", "가"), ("2", "나")]
+    assert numbered(["내용", "비고"], [("가", "")]) == [("가", "")]
+
+
+def test_번호_열_칸은_검사하지_않고_나머지_칸만_본다(todos):
+    answer = {"columns": ["No.", "할 일", "담당"], "rows": [
+        {"m": "m4", "cells": ["", "QA 일정표 공유", "김철수"]},
+        {"m": "m7", "cells": ["7", "회의실 예약", "이영희"]},                   # AI 가 넣은 숫자도 막지 않는다 (코드가 덮어씀)
+        {"m": "m10", "cells": ["", "식당 후보 알아보기", ""]}]}
+    table, problems = check(answer, todos, 3)
+    assert problems == [] and table is not None
+    only_number = {"columns": ["No.", "할 일"], "rows": [{"m": m.ref, "cells": ["1", ""]} for m in todos]}
+    assert any("모두 비었음" in p for p in check(only_number, todos, 2)[1])    # 번호만 있는 행은 빈 행
+
+
+def test_정한_번호_열은_초안에서_행_순서대로_채워진다():
+    body = v08(load_request(), fields_with_table(columns=4, columnNames=["No.", "할 일", "담당", ""]))
+    validate_request(body)
+    answer = {"columns": ["No.", "할 일", "담당", "기한"], "rows": [
+        {"m": "m10", "cells": ["", "식당 후보 알아보기", "", ""]},
+        {"m": "m4", "cells": ["", "QA 일정표 공유", "김철수", "수요일까지"]},
+        {"m": "m7", "cells": ["", "회의실 예약", "이영희", ""]}]}
+    result = make_draft(body, ScriptLLM(GOOD, answer))
+    table = result["sections"][3]
+    assert result["status"] == SUCCEEDED
+    assert table["content"].splitlines()[2:] == [
+        "| 1 | QA 일정표 공유 | 김철수 | 수요일까지 |", "| 2 | 회의실 예약 | 이영희 |  |", "| 3 | 식당 후보 알아보기 |  |  |"]
+    assert [r["cells"][0] for r in table["evidence"]] == ["1", "2", "3"]

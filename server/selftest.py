@@ -828,6 +828,25 @@ def test_metrics():
     m.shutdown()
 
 
+def test_duration_buckets():
+    """호출 시간 구간: 예전 경계를 남기고, 호출이 몰리는 구간을 나누고, 재시도까지 걸린 호출도 담는다."""
+    from bisect import bisect_left
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from .metrics import Metrics
+    reader = InMemoryMetricReader()
+    m = Metrics([reader])
+    for sec in (3.2, 4.8, 12.1, 16.9, 22.1, 28.4, 200.0):
+        m.record_operation("openai", "gpt-x", "agenda_opinions", sec)
+    dp = [dp for rm in reader.get_metrics_data().resource_metrics for sm in rm.scope_metrics for met in sm.metrics
+          if met.name == "gen_ai.client.operation.duration" for dp in met.data.data_points][0]
+    bounds = list(dp.explicit_bounds)                                            # 실제로 쓰이는 구간 (설정값이 아니라 지표에서 읽음)
+    assert bounds == sorted(set(bounds)), bounds
+    assert {0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120} <= set(bounds), "예전 경계가 빠짐"
+    assert dp.bucket_counts[-1] == 0 and bounds[-1] >= 240, "재시도까지 걸린 호출이 마지막 구간을 넘침"
+    assert len({bisect_left(bounds, s) for s in (3.2, 4.8, 12.1, 16.9, 22.1, 28.4)}) == 6, bounds    # 서로 다른 구간에 들어감
+    m.shutdown()
+
+
 def test_llm_operation_hook():
     from summary import meeting_summary
     old_operation, old_usage = meeting_summary.OPERATION_HOOK, meeting_summary.USAGE_HOOK
@@ -3043,6 +3062,7 @@ def main():
     test_rejects_and_warnings()
     test_failure_does_not_stop_worker()
     test_metrics()
+    test_duration_buckets()
     test_cache_usage()
     test_llm_operation_hook()
     test_api()

@@ -313,6 +313,7 @@ jobs:
     # 기다리지 않는다. 같은 코드의 dev 이미지가 아직 없으면 그냥 끝내고, dev release가 끝날 때 이 작업을 다시 부른다 (release.sh)
     timeout-minutes: 10
     permissions:
+      id-token: write
       contents: write
       actions: read
     concurrency:
@@ -343,6 +344,26 @@ jobs:
           DEV_GITOPS_TOKEN: ${{ secrets.DEV_GITOPS_TOKEN }}
           RELEASE_TAG: ${{ steps.release.outputs.version }}
         run: python3 infra-tools/scripts/dev/promote-image.py
+      - name: 검증한 PROD 이미지 전달 계획
+        id: prod_plan
+        if: steps.release.outputs.version != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.version }}
+        run: python3 infra-tools/scripts/prod/promote-image.py plan --plan "$RUNNER_TEMP/prod-image-plan.json"
+      - name: PROD 이미지 전달 권한 연결
+        if: steps.release.outputs.version != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.prod_plan.outputs.role_arn }}
+          aws-region: ap-northeast-2
+      - name: 같은 이미지 전달 및 PROD 배포 승인 PR
+        if: steps.release.outputs.version != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROD_GITOPS_TOKEN: ${{ secrets.DEV_GITOPS_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.version }}
+        run: python3 infra-tools/scripts/prod/promote-image.py publish --plan "$RUNNER_TEMP/prod-image-plan.json"
 'on':
   push:
     branches:

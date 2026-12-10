@@ -68,7 +68,7 @@ COPY minutes/ minutes/
 
 FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS runtime-builder
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
- && apt-get install -y --no-install-recommends ca-certificates tzdata \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata libc6 \
     libssl3t64 libbz2-1.0 libffi8 libgcc-s1 libgomp1 libstdc++6 zlib1g liblzma5 \
     libdb5.3t64 libgdbm6t64 libgdbm-compat4t64 libcrypt1 \
  && rm -rf /var/lib/apt/lists/*

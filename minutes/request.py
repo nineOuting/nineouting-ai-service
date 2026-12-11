@@ -192,12 +192,22 @@ def _summary(summary, agenda_ids):
         if a.get("status") not in STATUSES:
             raise InvalidInput(f"{where}.status는 {', '.join(STATUSES)} 중 하나여야 함")
         _result_points(a.get("decisionPoints"), f"{where}.decisionPoints", point_ids)
-        for key, text_key in (("summary", "text"), ("opinions", "text"), ("todos", "task")):
-            items = a.get(key) or []
-            if not isinstance(items, list):
-                raise InvalidInput(f"{where}.{key}가 목록이 아님")
-            for j, item in enumerate(items):
-                _item(item, f"{where}.{key}[{j}]", text_key, item_ids)
+        _items(a, where, item_ids)
+    unassigned = summary.get("unassigned")               # 안건에 속하지 않은 내용 (명세 5.2). 없거나 null 이면 안건별 내용만
+    if unassigned is not None:
+        if not isinstance(unassigned, dict):
+            raise InvalidInput("summary.unassigned가 객체나 null이 아님")
+        _items(unassigned, "summary.unassigned", item_ids)
+
+
+def _items(block, where, item_ids):
+    """요약 문장·의견·할 일 목록. 안건 하나와 unassigned 가 같은 모양이다. 항목 id 는 요약 전체에서 겹치지 않아야 한다."""
+    for key, text_key in (("summary", "text"), ("opinions", "text"), ("todos", "task")):
+        items = block.get(key) or []
+        if not isinstance(items, list):
+            raise InvalidInput(f"{where}.{key}가 목록이 아님")
+        for j, item in enumerate(items):
+            _item(item, f"{where}.{key}[{j}]", text_key, item_ids)
 
 
 def _result_points(points, where, seen):
@@ -258,7 +268,8 @@ def _previous_lines(lines):
 def _source(source, where):
     if not isinstance(source, dict):
         raise InvalidInput(f"{where}가 객체가 아님")
-    _positive_int(source.get("agendaId"), f"{where}.agendaId")
+    if "agendaId" not in source or source["agendaId"] is not None:      # null 은 안건에 속하지 않은 내용에서 나온 줄 (명세 5.6)
+        _positive_int(source.get("agendaId"), f"{where}.agendaId")
     if source.get("kind") not in KINDS:
         raise InvalidInput(f"{where}.kind는 {', '.join(KINDS)} 중 하나여야 함")
     _optional_str(source.get("id"), f"{where}.id")

@@ -44,7 +44,7 @@ from dataclasses import dataclass, replace
 
 from shared.jamo import has_number, similarity, sounds_alike, syllables  # noqa: F401  (similarity 는 시험이 여기서 가져간다)
 
-from .materials import agenda_points, opinion_covered, summary_seqs
+from .materials import agenda_points, opinion_covered, summary_blocks, summary_seqs
 from .models import Material
 from .placement import Prompt, _one_line, _quote, ask, load_prompt
 
@@ -167,7 +167,7 @@ def read_fixes(data) -> tuple[list[tuple[str, str, str | None]] | None, list[str
 def dropped_opinions(summary: dict) -> list[str]:
     """요약 문장이 이미 담아 재료가 되지 않은 의견의 글 (materials.build_materials 와 같은 규칙)."""
     out = []
-    for agenda in summary.get("agendas") or []:
+    for agenda in summary_blocks(summary):
         covered = summary_seqs(agenda)
         out += [o["text"] for o in agenda.get("opinions") or [] if opinion_covered(o, covered)]
     return out
@@ -177,7 +177,7 @@ def source_text(summary: dict, agendas: list[dict]) -> str:
     """맞는 표기의 출처. 요청 요약의 모든 글(요약 문장, 의견, 할 일, 결정 내용. 사람이 고친 것 포함)에서 「」 안을 지운 것,
     안건 제목, 결정할 사항 문구."""
     texts = []
-    for agenda in summary.get("agendas") or []:
+    for agenda in summary_blocks(summary):
         texts += [i["text"] for key in ("summary", "opinions") for i in agenda.get(key) or []]
         texts += [t["task"] for t in agenda.get("todos") or []]
         texts += [p.get("decisionText") or "" for p in agenda.get("decisionPoints") or []]

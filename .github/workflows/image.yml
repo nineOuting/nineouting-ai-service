@@ -1,4 +1,4 @@
-# Build and verify locally, then publish directly to DEV ECR.
+# Build and verify locally, then publish directly to PROD ECR.
 name: image
 jobs:
   build:
@@ -58,7 +58,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
       - name: Test ECR publish failure paths (offline)
-        run: python3 .github/scripts/test_publish_dev_ecr.py
+        run: |
+          python3 .github/scripts/test_publish_dev_ecr.py
+          python3 .github/scripts/test_release_guard.py
       - uses: docker/setup-buildx-action@v3
       - name: Build local image
         id: build_local_image
@@ -215,7 +217,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   dev-ecr:
-    name: Verify and publish DEV ECR image
+    name: Verify and publish PROD ECR image
     needs: build
     if: github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -230,8 +232,8 @@ jobs:
       image_tag: ${{ steps.publish.outputs.image_tag }}
     env:
       AWS_REGION: ap-northeast-2
-      EXPECTED_ACCOUNT: '443845329525'
-      TARGET_IMAGE: 443845329525.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-dev-ai-service
+      EXPECTED_ACCOUNT: '377426330610'
+      TARGET_IMAGE: 377426330610.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-prod-ai-service
       LOCAL_IMAGE: nineouting-verified:local
     steps:
       - uses: actions/checkout@v4
@@ -241,25 +243,25 @@ jobs:
       - name: Load verified image
         run: gunzip -c verified-image.tar.gz | docker load
       - uses: docker/setup-buildx-action@v3
-      - name: Authenticate to DEV with OIDC
+      - name: Authenticate to PROD ECR with OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::443845329525:role/nineouting-dev-ai-service-github
+          role-to-assume: arn:aws:iam::377426330610:role/nineouting-prod-ai-service-github
           aws-region: ap-northeast-2
           role-session-name: gha-ai-${{ github.run_id }}
-      - name: Check DEV account
+      - name: Check registry account
         shell: bash
         run: |
           set -euo pipefail
           account=$(aws sts get-caller-identity --query Account --output text)
           test "$account" = "$EXPECTED_ACCOUNT"
           echo "AWS account verified: $account"
-      - name: Login to DEV ECR
+      - name: Login to PROD ECR
         uses: aws-actions/amazon-ecr-login@v2
-      - name: Publish and verify exact local image in DEV ECR
+      - name: Publish and verify exact local image in PROD ECR
         id: publish
         run: bash .github/scripts/publish-dev-ecr.sh
-      - name: Save verified DEV image reference
+      - name: Save verified image reference
         uses: actions/upload-artifact@v4
         with:
           name: dev-ecr-image-${{ github.run_id }}-${{ github.run_attempt }}
@@ -285,7 +287,7 @@ jobs:
       cancel-in-progress: false
     env:
       AWS_REGION: ap-northeast-2
-      TARGET_IMAGE: 443845329525.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-dev-ai-service
+      TARGET_IMAGE: 377426330610.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-prod-ai-service
     steps:
       - uses: actions/checkout@v4
         with:
@@ -294,10 +296,10 @@ jobs:
         with:
           name: dev-ecr-image-${{ github.run_id }}-${{ github.run_attempt }}
           path: verified-image
-      - name: Authenticate to DEV with OIDC
+      - name: Authenticate to PROD ECR with OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::443845329525:role/nineouting-dev-ai-service-github
+          role-to-assume: arn:aws:iam::377426330610:role/nineouting-prod-ai-service-github
           aws-region: ap-northeast-2
           role-session-name: gha-release-${{ github.run_id }}
       - name: 버전 태그와 사전 릴리스
@@ -337,13 +339,6 @@ jobs:
           path: infra-tools
           token: ${{ secrets.DEV_GITOPS_TOKEN }}
           persist-credentials: false
-      - name: 정식 릴리스 배포 PR
-        if: steps.release.outputs.version != ''
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          DEV_GITOPS_TOKEN: ${{ secrets.DEV_GITOPS_TOKEN }}
-          RELEASE_TAG: ${{ steps.release.outputs.version }}
-        run: python3 infra-tools/scripts/dev/promote-image.py
       - name: 검증한 PROD 이미지 전달 계획
         id: prod_plan
         if: steps.release.outputs.version != ''
@@ -382,6 +377,8 @@ jobs:
       - collect_runtime.py
       - .dockerignore
       - .github/workflows/image.yml
+      - .github/scripts/test_release_guard.py
+      - .github/scripts/release.sh
       - .github/scripts/publish-dev-ecr.sh
       - .github/scripts/test_publish_dev_ecr.py
   pull_request:
@@ -396,6 +393,8 @@ jobs:
       - collect_runtime.py
       - .dockerignore
       - .github/workflows/image.yml
+      - .github/scripts/test_release_guard.py
+      - .github/scripts/release.sh
       - .github/scripts/publish-dev-ecr.sh
       - .github/scripts/test_publish_dev_ecr.py
   workflow_dispatch: null

@@ -162,6 +162,7 @@
 | `requestRev` | 마지막으로 반영한 종료 버튼 요청의 `rev`. 요청 없이 `end`만 온 경우 `null` (`leftover`와 같은 값) |
 | `final` | 회의가 끝났다. 이때의 값이 마지막이다 |
 | `agendas` | 안건마다 한 칸. **보드 `agendas[]`와 같은 순서**이고 안건 목록의 모든 안건이 들어 있다 |
+| `unassigned` | 같은 시점 보드의 `unassigned`(안건 없이 시작한 회의의 전체 묶음 `{summary, opinions, todos}`) 사본. 안건을 두고 시작한 회의는 `null`. 상태가 없어 `leftover`에는 들어가지 않는다 (`no-agenda-contract.md`) |
 
 ### 3.1 안건 한 칸 (`agendas[]`)
 
@@ -209,7 +210,7 @@
 | 값 | 뜻 |
 |---|---|
 | `built` | 마지막으로 낸 보드에 정리본이 있었다 |
-| `agendas`, `decided`, `todos` | 마지막 정리본의 안건 수, 그중 `DECIDED`인 안건 수, 할 일 수 (없으면 0) |
+| `agendas`, `decided`, `todos` | 마지막 정리본의 안건 수, 그중 `DECIDED`인 안건 수, 할 일 수 (없으면 0). 할 일 수에는 전체 묶음의 할 일도 들어간다 |
 | `failures` | 정리본을 만들다 실패한 횟수 |
 
 ## 6. 설정, 지표

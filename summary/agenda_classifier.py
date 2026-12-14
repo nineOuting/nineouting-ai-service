@@ -12,6 +12,9 @@
   - 사람이 고친 줄은 고정한다 (자동 분류가 덮어쓰지 않고, 결과로도 보내지 않는다). 최근에 고친 몇 건은 모델에 예시로 보여 준다.
   - 안건이 목록에서 사라지면 그 안건의 줄은 해당 없음으로 돌린다.
   - 이미 분류한 줄은 안건이 바뀌거나 글이 고쳐져도 다시 분류하지 않는다.
+    예외: 안건 없이 시작한 회의(처음 받은 목록이 비었거나 모두 회의 중 추가)에 안건이 추가되면, 자동으로 해당 없음이 된 줄을
+    새 목록으로 다시 분류한다 (docs/api/no-agenda-contract.md 2장). 이런 회의의 해당 없음 줄은 전체 묶음(UNASSIGNED)이 되어
+    요약·의견·할 일이 안건 하나처럼 정리한다 (board_agendas, board_keys, board_eff).
   - 결과는 "새로 분류했거나 바뀐 줄"만 담는다 (take_result).
 
 스레드: 요청 스레드(안건 목록, 고친 분류)와 일꾼 스레드(줄 처리, 모델 호출)가 함께 쓴다.
@@ -39,6 +42,17 @@ TASK = "agenda_classification"        # 토큰 사용량 지표의 ai.task 값
 MAX_TRIES = 3                         # 모델이 한 줄을 끝내 답하지 않을 때 이만큼 시도하면 해당 없음으로 둔다
 MAX_STREAK = 3                        # 연속 실패가 이만큼이면 이 회의의 분류를 멈춘다
 _MISSING = object()
+
+# 전체 묶음 (docs/api/no-agenda-contract.md). 안건 없이 시작한 회의에서 안건에 속하지 않은 줄을 모으는 묶음.
+# 요약·의견·할 일은 이 묶음을 안건 하나처럼 다룬다. 안건 key 는 agendaId 를 문자열로 바꾼 것이라 이 값과 겹치지 않는다.
+UNASSIGNED = "\x00unassigned"
+UNASSIGNED_AGENDA = {"id": None, "key": UNASSIGNED, "position": 1 << 30, "title": "안건 없음 (등록된 안건에 속하지 않은 발언)",
+                     "decision_point": "없음", "added": True}
+
+
+def agenda_key(agenda_id):
+    """수정 요청의 agendaId -> 안건 key. null 이면 전체 묶음이다 (no-agenda-contract.md 4장)."""
+    return UNASSIGNED if agenda_id is None else str(agenda_id)
 
 
 class ClassifyCfg:
@@ -121,6 +135,8 @@ class AgendaClassifier:
         self.lock = threading.RLock()
         self.store = TranscriptStore(meeting_id)
         self.agenda_version = None
+        self.no_agenda_start = None   # 안건 없이 시작한 회의인가. 처음 받은 목록이 비었거나 모두 회의 중 추가면 True (첫 목록 전에는 None)
+        self.rush = False             # 안건 없이 시작한 회의에 안건이 추가됨: 다시 분류할 줄을 간격을 기다리지 않고 분류한다
         self.agendas = []             # [{"id", "key", "position", "title", "decision_point", "added"}] 순서대로
         self.keys = set()             # 지금 목록에 있는 안건의 key (문자열)
         self.orig = {}                # key -> 받은 값 그대로의 agendaId (결과를 보낼 때 같은 타입으로 돌려준다)
@@ -169,6 +185,9 @@ class AgendaClassifier:
                 return "stale"
             new_keys = {a["key"] for a in agendas}
             removed = self.keys - new_keys
+            added = new_keys - self.keys
+            if self.agenda_version is None:
+                self.no_agenda_start = all(a.get("added") for a in agendas)
             self.agenda_version = version
             self.agendas = sorted(agendas, key=lambda a: a["position"])
             self.keys = new_keys
@@ -181,7 +200,42 @@ class AgendaClassifier:
                 if lk["key"] in removed:
                     lk["key"] = None
                     self.force.add(seq)
+            if self.no_agenda_start and added:
+                # 안건 없이 시작한 회의에 안건이 추가됨: 앞 발언까지 새 목록으로 나눈다 (no-agenda-contract.md 2장).
+                # 자동으로 해당 없음이 된 줄만 다시 분류한다. 안건에 연결된 줄과 사람이 고친 줄은 그대로 둔다.
+                back = [seq for seq, k in self.labels.items() if k is None]
+                for seq in back:
+                    del self.labels[seq]
+                    self.tries.pop(seq, None)
+                self._scan()
+                self.rush = bool(self.pending)
+                log.info("안건 추가로 다시 분류 meeting=%s lines=%s", self.meeting_id, len(back))
             return "accepted"
+
+    # ---------------- 전체 묶음 (요약·의견·할 일이 읽는다) ----------------
+    def board_agendas(self):
+        """요약·의견·할 일이 다루는 안건 목록. 안건 없이 시작한 회의면 끝에 전체 묶음(UNASSIGNED_AGENDA)을 붙인다. 락 안에서 부른다."""
+        out = [dict(a) for a in self.agendas]
+        if self.no_agenda_start:
+            out.append(dict(UNASSIGNED_AGENDA))
+        return out
+
+    def board_keys(self):
+        return set(self.keys) | ({UNASSIGNED} if self.no_agenda_start else set())
+
+    def board_eff(self, ids):
+        """ids 의 줄마다 담을 곳 {seq: 안건 key 또는 None(해당 없음)}. 아직 분류하지 않은 줄은 빠진다. 락 안에서 부른다.
+        안건을 두고 시작한 회의는 분류 결과(_eff) 그대로다.
+        안건 없이 시작한 회의는 해당 없음 줄과, 안건이 하나도 없어 분류하지 않은 줄을 전체 묶음(UNASSIGNED)에 담는다."""
+        out = {}
+        mode = bool(self.no_agenda_start)
+        for i in ids:
+            if i in self.locks or i in self.labels:
+                k = self._eff(i)
+                out[i] = UNASSIGNED if mode and (k is None or k not in self.keys) else k
+            elif mode and not self.agendas:
+                out[i] = UNASSIGNED
+        return out
 
     def apply_corrections(self, corrections):
         """사람이 고친 분류를 고정한다. 반환: 새로 반영한 건수."""
@@ -212,8 +266,9 @@ class AgendaClassifier:
 
     def _wanted(self, final):
         if self.halted or not self.agendas or not self.pending:
+            self.rush = self.rush and bool(self.pending) and not self.halted
             return False
-        return final or len(self.pending) >= self.cfg.max_lines or self.now_ms >= self.next_due_ms
+        return final or self.rush or len(self.pending) >= self.cfg.max_lines or self.now_ms >= self.next_due_ms
 
     def process(self, final=False):
         """분류할 때가 되었으면 모델을 불러 분류한다. 반환: 모델을 부른 횟수. 모델 호출은 락 밖에서 한다."""
@@ -350,7 +405,7 @@ class AgendaClassifier:
     def info(self):
         """상태 조회용. 전사 내용과 안건 제목은 넣지 않는다."""
         with self.lock:
-            return {"agendaVersion": self.agenda_version, "agendas": len(self.agendas),
+            return {"agendaVersion": self.agenda_version, "agendas": len(self.agendas), "noAgendaStart": self.no_agenda_start,
                     "classified": len(self.labels), "pending": len(self.pending), "locked": len(self.locks),
                     "calls": self.calls, "errors": self.errors, "halted": self.halted,
                     "currentAgendaId": self._id(self._current_key())}
@@ -531,7 +586,49 @@ def selftest():
     finally:
         me.call_llm = real
     assert calls == [("gemini", "m", "agenda_classification", True)], calls
-    print("안건 분류기 자체 시험 통과 (안건 대기, 증분 결과, 고정과 예시, 직전 대화, 안건 삭제, 호출 중 변경, 실패, 상한, 종료, id 타입, 지표 이름)")
+
+    # 11) 안건 없이 시작한 회의 (no-agenda-contract.md): 빈 목록이면 모든 줄이 전체 묶음. 안건이 추가되면 해당 없음 줄만 다시 분류한다
+    def added(i, title, decision, pos):
+        return {"id": i, "key": str(i), "position": pos, "title": title, "decision_point": decision, "added": True}
+    c = AgendaClassifier("t", ClassifyCfg(refresh_sec=999, max_lines=2))      # 간격을 길게 둬도 안건이 추가되면 기다리지 않고 다시 분류한다
+    c.receive({"lines": [ln(1, 0, "배포는 목요일로 하죠"), ln(2, 4000, "점심 메뉴 골라요"), ln(3, 8000, "비용 한도를 정하죠"),
+                         ln(4, 12000, "주말 날씨 좋대요"), ln(5, 13000, "네", kind="backchannel")], "edits": [], "sent_ms": 13000})
+    assert c.board_agendas() == [] and c.board_eff([1, 2]) == {}, "첫 목록 전에는 전체 묶음이 없다"
+    assert c.set_agendas(1, []) == "accepted" and c.no_agenda_start is True and c.info()["noAgendaStart"] is True
+    assert [a["key"] for a in c.board_agendas()] == [UNASSIGNED] and c.board_keys() == {UNASSIGNED}
+    assert c.process() == 0 and c.take_result() is None, "안건이 없으면 모델을 부르지 않는다"
+    assert c.board_eff([1, 2, 3, 4]) == {1: UNASSIGNED, 2: UNASSIGNED, 3: UNASSIGNED, 4: UNASSIGNED}
+    c.set_agendas(2, [added("a1", "배포 일정", "날짜", 1)])
+    assert c.no_agenda_start is True and c.process() == 2, "추가된 안건으로 앞 발언까지 바로 나눈다 (2줄씩 2번)"
+    r = c.take_result()
+    assert r["lines"] == [{"seq": 1, "agendaId": "a1"}, {"seq": 2, "agendaId": None}, {"seq": 3, "agendaId": None}, {"seq": 4, "agendaId": None}], r
+    assert c.board_eff([1, 2, 3, 4]) == {1: "a1", 2: UNASSIGNED, 3: UNASSIGNED, 4: UNASSIGNED}
+    assert [a["key"] for a in c.board_agendas()] == ["a1", UNASSIGNED] and c.board_keys() == {"a1", UNASSIGNED}
+    c.apply_corrections([{"seq": 4, "agenda_id": None, "rev": 1}])           # 사람이 해당 없음으로 고정한 줄
+    c.set_agendas(3, [added("a1", "배포 일정", "날짜", 1), added("a2", "예산 배분", "비용 한도를 정한다", 2)])
+    assert c.pending == {2, 3}, "해당 없음 줄만 다시 분류 (안건 줄, 사람이 고친 줄은 그대로)"
+    assert c.board_eff([1, 2, 3, 4]) == {1: "a1", 4: UNASSIGNED}, "다시 분류하는 동안에는 담지 않는다"
+    assert c.process() == 1
+    assert c.take_result()["lines"] == [{"seq": 3, "agendaId": "a2"}], "바뀐 줄만 결과에 담는다"
+    assert c.board_eff([1, 2, 3, 4]) == {1: "a1", 2: UNASSIGNED, 3: "a2", 4: UNASSIGNED} and c.rush is False
+    c.set_agendas(4, [added("a2", "예산 배분", "비용 한도를 정한다", 2)])       # 안건이 사라지면 그 줄은 전체 묶음으로
+    assert c.board_eff([1, 3]) == {1: UNASSIGNED, 3: "a2"} and c.pending == set()
+    # 첫 목록이 모두 회의 중 추가여도 안건 없이 시작한 회의다
+    c = fresh()
+    c.set_agendas(1, [added("a1", "배포 일정", "날짜", 1)])
+    assert c.no_agenda_start is True and [a["key"] for a in c.board_agendas()] == ["a1", UNASSIGNED]
+    # 안건을 두고 시작한 회의: 전체 묶음이 없고, 안건이 추가돼도 이미 분류한 줄은 다시 분류하지 않는다
+    c = fresh()
+    c.receive({"lines": [ln(1, 0, "점심 메뉴 골라요")], "edits": [], "sent_ms": 1000})
+    c.set_agendas(1, A)
+    c.process()
+    assert c.no_agenda_start is False and c.board_agendas() == A and c.board_keys() == {"a1", "a2"}
+    assert c.board_eff([1]) == {1: None}, "해당 없음은 그대로 None"
+    c.set_agendas(2, A + [added("a3", "점심 메뉴", "메뉴", 3)])
+    assert c.pending == set() and c.labels == {1: None}, "안건을 두고 시작한 회의는 다시 분류하지 않는다"
+    assert agenda_key(None) == UNASSIGNED and agenda_key(101) == "101"
+    print("안건 분류기 자체 시험 통과 (안건 대기, 증분 결과, 고정과 예시, 직전 대화, 안건 삭제, 호출 중 변경, 실패, 상한, 종료, id 타입, 지표 이름, "
+          "안건 없이 시작한 회의)")
 
 
 if __name__ == "__main__":

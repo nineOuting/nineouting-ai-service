@@ -470,6 +470,32 @@ def selftest():
     feed(c, V2LINES, 13000)
     assert o.process() == 1 and len(items(o)) == 1 and o.calls == 1 and o.info()["promptVersion"] == "v1"
 
+    # 20-1) 안건 없이 시작한 회의 (no-agenda-contract.md): 전체 묶음을 안건 하나처럼 정리한다. 맞장구도 붙인다. 고침은 agendaId null 로 온다
+    from agenda_classifier import UNASSIGNED
+    seen = []
+    c, o = fresh(agendas=(), llm=lambda u: seen.append(u) or echo_llm(u))
+    c.set_agendas(1, [])
+    feed(c, BASE + [ln(5, 13000, "네", kind="backchannel")], 14000)
+    assert o.process() == 1 and "제목: 안건 없음" in seen[-1] and "[맞장구] 네" in seen[-1], seen
+    b = o.board_items()
+    assert set(b) == {UNASSIGNED} and [x["evidenceSeqs"] for x in b[UNASSIGNED]] == [[1], [2], [3], [4]], b
+    iid = b[UNASSIGNED][0]["id"]
+    r = o.apply_edits([{"agenda_id": None, "target": "opinion", "item_id": iid, "action": "edit", "text": "사람이 쓴 의견",
+                        "kind": "OPINION", "evidence_seqs": [1], "rev": 1}])
+    assert r == {"applied": 1, "ignored": []}, r
+    c.set_agendas(2, [dict(A1, added=True)])      # 회의 중 추가: 앞 발언까지 새 안건으로 옮겨 간다
+    c.process()
+    o.process()
+    b = o.board_items()
+    assert set(b) == {"a1", UNASSIGNED} and len(b["a1"]) == 4, b
+    assert [(x["id"], x["edited"], x["needsCheck"]) for x in b[UNASSIGNED]] == [(iid, True, True)], \
+        "줄이 모두 옮겨 가면 AI 항목은 비우고, 고친 항목은 전체 묶음에 남기고 확인 필요를 켠다"
+    # 안건을 두고 시작한 회의에는 전체 묶음이 없다
+    c, o = fresh()
+    feed(c, BASE, 13000)
+    o.process()
+    assert set(o.board_items()) == {"a1", "a2"}
+
     # 21) 로그에는 전사, 안건 제목, 항목 문장이 남지 않는다
     logging.getLogger("ai-service").removeHandler(h)
     text = "\n".join(records)

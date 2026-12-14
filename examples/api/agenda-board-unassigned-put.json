@@ -1,0 +1,142 @@
+{
+  "version": 1797126400512,
+  "basedOnSeq": 38,
+  "currentAgendaId": 201,
+  "agendas": [
+    {
+      "agendaId": 201,
+      "status": "DISCUSSING",
+      "statusReason": {
+        "text": "결정할 사항 1개 중 0개가 결정됐어요 (미결 1개)",
+        "evidenceSeqs": [
+          36
+        ]
+      },
+      "decisionPoints": [
+        {
+          "decisionPointId": 21,
+          "status": "UNDECIDED",
+          "decisionText": "회원 가입 단계 수는 아직 정해지지 않았다",
+          "evidenceSeqs": [
+            36
+          ],
+          "edited": false,
+          "needsCheck": false,
+          "statusEdited": false
+        }
+      ],
+      "summary": [
+        {
+          "id": "m7q2c1-9",
+          "text": "회원 가입을 세 단계에서 두 단계로 줄이자는 제안이 있었어요.",
+          "evidenceSeqs": [
+            12,
+            14
+          ],
+          "edited": false,
+          "needsCheck": false
+        },
+        {
+          "id": "m7q2c1-10",
+          "text": "약관 동의를 첫 화면에 합치면 이탈이 줄어드는지 물었어요.",
+          "evidenceSeqs": [
+            33,
+            36
+          ],
+          "edited": false,
+          "needsCheck": false
+        }
+      ],
+      "opinions": [
+        {
+          "id": "m7q2c1-11",
+          "text": "회원 가입을 두 단계로 줄이자는 의견이 있었어요.",
+          "kind": "OPINION",
+          "evidenceSeqs": [
+            12,
+            14
+          ],
+          "edited": false,
+          "needsCheck": false
+        },
+        {
+          "id": "m7q2c1-12",
+          "text": "약관 동의를 합치면 화면이 길어질 수 있다고 걱정했어요.",
+          "kind": "CONCERN",
+          "evidenceSeqs": [
+            35
+          ],
+          "edited": false,
+          "needsCheck": false
+        }
+      ],
+      "todos": []
+    }
+  ],
+  "unassigned": {
+    "summary": [
+      {
+        "id": "m7q2c1-3",
+        "text": "지난주 배포 뒤 들어온 문의가 대부분 로그인 오류였다고 했어요.",
+        "evidenceSeqs": [
+          2,
+          4
+        ],
+        "edited": false,
+        "needsCheck": false
+      },
+      {
+        "id": "m7q2c1-4",
+        "text": "다음 주 사내 행사 때문에 금요일 회의는 쉬기로 하자는 제안이 있었어요.",
+        "evidenceSeqs": [
+          20,
+          22
+        ],
+        "edited": false,
+        "needsCheck": false
+      },
+      {
+        "id": "m7q2c1-8",
+        "text": "회원 가입 개편은 다음 회의에서 디자인 시안을 보고 다시 이야기하기로 했어요.",
+        "evidenceSeqs": [
+          14,
+          15
+        ],
+        "edited": true,
+        "needsCheck": true
+      }
+    ],
+    "opinions": [
+      {
+        "id": "m7q2c1-5",
+        "text": "로그인 오류 문의는 비밀번호 재설정 안내로 줄일 수 있다는 의견이 있었어요.",
+        "kind": "OPINION",
+        "evidenceSeqs": [
+          5,
+          6
+        ],
+        "edited": false,
+        "needsCheck": false
+      }
+    ],
+    "todos": [
+      {
+        "id": "m7q2c1-6",
+        "task": "로그인 오류 문의 목록을 정리해서 공유하기로 했어요.",
+        "assigneeName": "영희",
+        "assigneeStatus": "MATCHED",
+        "assigneeUserId": 8,
+        "dueText": "목요일까지",
+        "evidenceSeqs": [
+          7
+        ],
+        "edited": false,
+        "needsCheck": false,
+        "unclear": false
+      }
+    ]
+  },
+  "offTopic": null,
+  "leftover": null,
+  "todaySummary": null
+}

@@ -118,6 +118,7 @@
       "todos": []
     }
   ],
+  "unassigned": null,
   "offTopic": null,
   "leftover": {
     "requestRev": 3,

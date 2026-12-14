@@ -8,6 +8,7 @@
 새로 요약하지 않는다. 보드에 이미 있는 값을 복사해 담을 뿐이고, 모델은 부르지 않는다 (비용 0).
 회의록 초안(AI-10)이 이 칸을 그대로 재료로 쓴다 (결정 문장은 초안이 DECIDED 안건의 statusReason 으로 만든다. 여기서 만들지 않는다).
 
+unassigned : 보드의 unassigned 칸(안건 없이 시작한 회의의 전체 묶음) 복사본. 안건을 두고 시작한 회의는 null.
 agendas[] : 보드의 agendas[] 순서 그대로, 안건마다
   agendaId, status, statusReason, summary[], opinions[], todos[]
   status 는 종료 확정을 가정한 값(AgendaStatusJudge.board_status(preview_final=True))이다. 그래서 DISCUSSING 은 오지 않는다(UNDECIDED 로 바뀐다).
@@ -23,10 +24,11 @@ import copy
 DECIDED = "DECIDED"
 
 
-def build_today_summary(meta, ents):
+def build_today_summary(meta, ents, unassigned=None):
     """정리본을 만든다.
     meta: {"requestRev", "final", "status_info"}  status_info 는 안건 key -> {"status", "reason"} (종료 확정을 가정한 값)
     ents: [(안건 key, 보드의 안건 항목)] 보드의 agendas[] 순서. 항목에 summary, opinions, todos 가 있어야 한다.
+    unassigned: 보드의 unassigned 칸 (전체 묶음 {summary, opinions, todos}). 복사해 담는다. 안건을 두고 시작한 회의는 None.
     상태가 없는 안건은 담지 않는다 (보드는 모든 안건의 상태를 내므로 실제로는 없는 경우)."""
     info = meta["status_info"]
     agendas = []
@@ -41,15 +43,17 @@ def build_today_summary(meta, ents):
                         "summary": copy.deepcopy(ent["summary"]),
                         "opinions": copy.deepcopy(ent["opinions"]),
                         "todos": copy.deepcopy(ent["todos"])})
-    return {"requestRev": meta["requestRev"], "final": bool(meta["final"]), "agendas": agendas}
+    return {"requestRev": meta["requestRev"], "final": bool(meta["final"]), "agendas": agendas,
+            "unassigned": copy.deepcopy(unassigned) if unassigned is not None else None}
 
 
 def counts(ts):
     """상태 조회용 개수. 내용은 담지 않는다."""
     if ts is None:
         return {"agendas": 0, "decided": 0, "todos": 0}
+    un = ts.get("unassigned") or {}
     return {"agendas": len(ts["agendas"]), "decided": sum(1 for a in ts["agendas"] if a["status"] == DECIDED),
-            "todos": sum(len(a["todos"]) for a in ts["agendas"])}
+            "todos": sum(len(a["todos"]) for a in ts["agendas"]) + len(un.get("todos", []))}
 
 
 # --------------------------------------------------------------------------------------
@@ -88,7 +92,8 @@ def selftest():
     out = build_today_summary(meta, ents)
 
     # 1) 머리값과 안건별 묶음: 보드 순서, 상태가 있는 안건 모두, 안건마다 같은 여섯 칸
-    assert set(out) == {"requestRev", "final", "agendas"} and out["requestRev"] == 4 and out["final"] is False
+    assert set(out) == {"requestRev", "final", "agendas", "unassigned"} and out["requestRev"] == 4 and out["final"] is False
+    assert out["unassigned"] is None, "안건을 두고 시작한 회의는 전체 묶음이 null"
     assert [a["agendaId"] for a in out["agendas"]] == [101, 102, 103, 104, 105], "보드 순서, 상태 없는 107 은 없다"
     assert all(set(a) == {"agendaId", "status", "statusReason", "decisionPoints", "summary", "opinions", "todos"} for a in out["agendas"])
     assert "decision" not in out["agendas"][0], "안건 단위 결정 문장(decision)은 없다. 결정 문장은 사항별 decisionText 다"
@@ -127,13 +132,21 @@ def selftest():
     fin = build_today_summary({"requestRev": None, "final": True, "status_info": {"k1": {"status": "UNDECIDED", "reason": why("끝", 7)}}},
                               [("k1", ent(101, ["a"], [], [todo("t1", "x")]))])
     assert fin == {"requestRev": None, "final": True, "agendas": [
-        {"agendaId": 101, "status": "UNDECIDED", "statusReason": why("끝", 7), "decisionPoints": [], "summary": summ(101, ["a"]), "opinions": [], "todos": [todo("t1", "x")]}]}, fin
+        {"agendaId": 101, "status": "UNDECIDED", "statusReason": why("끝", 7), "decisionPoints": [], "summary": summ(101, ["a"]), "opinions": [], "todos": [todo("t1", "x")]}], "unassigned": None}, fin
     empty = build_today_summary({"requestRev": 1, "final": False, "status_info": {}}, [])
-    assert empty == {"requestRev": 1, "final": False, "agendas": []}
+    assert empty == {"requestRev": 1, "final": False, "agendas": [], "unassigned": None}
     assert counts(out) == {"agendas": 5, "decided": 2, "todos": 4} and counts(None) == {"agendas": 0, "decided": 0, "todos": 0}
+
+    # 5) 안건 없이 시작한 회의: 전체 묶음(unassigned)을 복사해 담는다. 안건이 없어도 정리본이 나온다. 할 일 개수에 함께 센다
+    un = {"summary": summ(0, ["전체 요약"]), "opinions": op(0, ["전체 의견"]), "todos": [todo("u1", "자료 공유")]}
+    nt = build_today_summary({"requestRev": 2, "final": True, "status_info": {}}, [], un)
+    assert nt == {"requestRev": 2, "final": True, "agendas": [], "unassigned": un}, nt
+    un["summary"][0]["text"] = "바뀜"
+    assert nt["unassigned"]["summary"][0]["text"] == "전체 요약", "전체 묶음도 복사해 담는다"
+    assert counts(nt) == {"agendas": 0, "decided": 0, "todos": 1}
     import json
     json.dumps(out)
-    print("AI-08 오늘 회의 요약 정리본 자체 시험 통과 (안건별 묶음, 결정할 사항별 결과, 결정 문장 없음, 복사본, 끝, 빈 결과)")
+    print("AI-08 오늘 회의 요약 정리본 자체 시험 통과 (안건별 묶음, 결정할 사항별 결과, 결정 문장 없음, 복사본, 끝, 빈 결과, 전체 묶음)")
 
 
 if __name__ == "__main__":

@@ -4,9 +4,9 @@ set -euo pipefail
 test "${GITHUB_REPOSITORY:?}" = nineOuting/nineouting-ai-service
 test "${GITHUB_REF:?}" = refs/heads/develop
 [[ "${GITHUB_EVENT_NAME:?}" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || { echo "::error::Invalid publish event"; exit 1; }
-test "${EXPECTED_ACCOUNT:?}" = 443845329525
+test "${EXPECTED_ACCOUNT:?}" = 377426330610
 test "${AWS_REGION:?}" = ap-northeast-2
-test "${TARGET_IMAGE:?}" = 443845329525.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-dev-ai-service
+test "${TARGET_IMAGE:?}" = 377426330610.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-prod-ai-service
 [[ "${GITHUB_SHA:?}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid publish context or digest"; exit 1; }
 [[ "${GITHUB_RUN_ID:?}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:?}" =~ ^[0-9]+$ ]] || { echo "::error::Invalid publish context or digest"; exit 1; }
 test "${LOCAL_IMAGE:?}" = nineouting-verified:local

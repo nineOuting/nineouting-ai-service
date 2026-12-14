@@ -1924,7 +1924,7 @@ def test_agenda_today_summary_flow():
     assert reg.wait_idle(path) and pub.wait_idle()
     b = boards()[-1]
     ts = b["todaySummary"]
-    assert len(boards()) == n0 + 1 and set(ts) == {"requestRev", "final", "agendas"}, ts
+    assert len(boards()) == n0 + 1 and set(ts) == {"requestRev", "final", "agendas", "unassigned"} and ts["unassigned"] is None, ts
     assert ts["requestRev"] == 1 and ts["final"] is False
     assert [x["agendaId"] for x in ts["agendas"]] == [x["agendaId"] for x in b["agendas"]] == [101, 102, 103], "안건 순서 그대로, 안건마다 한 칸"
     assert [x["status"] for x in ts["agendas"]] == ["DECIDED", "UNDECIDED", "NOT_STARTED"], "flush 로 방금 나온 결정이 정리본에 들어간다"
@@ -2011,6 +2011,84 @@ def test_agenda_today_summary_isolated():
     assert boards()[-1]["todaySummary"]["final"] is True, "고쳐진 뒤의 보드에서는 다시 만든다"
 
 
+def test_no_agenda_flow():
+    """안건 없이 시작한 회의 (no-agenda-contract.md): 빈 안건 목록이면 회의 전체를 전체 묶음(unassigned)으로 정리해 보드에 담고,
+    회의 중에 안건이 추가되면 앞 발언까지 새 안건으로 나누며, 전체 묶음의 고침은 agendaId null 로 받는다. 종료 때 정리본에도 담는다"""
+    from agenda_classifier import ClassifyCfg
+    sent = []
+    pub = Publisher("http://backend", sender=lambda url, p: (sent.append((url, p)) or (True, False, 200)), board_interval=0)
+    reg = Registry(cfg_from_env({}), publisher=pub, classify_cfg=ClassifyCfg(refresh_sec=0))
+    mid, path = 93, "93"
+    boards = lambda: [p for u, p in sent if u.endswith("/agenda-board")]
+    cls = lambda: [p for u, p in sent if u.endswith("/agenda-classification")]
+    reg.receive_event(path, {"meetingId": mid, "event": "start", "atMs": 0})
+    assert reg.receive_agendas(path, {"meetingId": mid, "version": 1, "agendas": []})["result"] == "accepted"
+    assert reg.wait_idle(path) and pub.wait_idle()
+    b = boards()[-1]
+    assert b["agendas"] == [] and b["unassigned"] == {"summary": [], "opinions": [], "todos": []}, "안건이 없어도 보드를 보낸다"
+    n = {"batch": 0}
+
+    def send(lines):
+        n["batch"] += 1
+        reg.receive_batch(path, {"meetingId": mid, "batch": n["batch"], "lines": lines, "edits": []})
+        assert reg.wait_idle(path) and pub.wait_idle()
+    send([lo_line(1, "배포 일정 이야기 1번"), lo_line(2, "점심 메뉴 이야기 2번"), lo_line(3, "주말 계획 이야기 3번"),
+          lo_line(4, "배포 일정 이야기 4번"), lo_line(5, "회의실 예약 이야기 5번")])
+    b = boards()[-1]
+    un = b["unassigned"]
+    assert b["agendas"] == [] and b["currentAgendaId"] is None and un["summary"], b
+    assert {q for x in un["summary"] for q in x["evidenceSeqs"]} <= {1, 2, 3, 4, 5}
+    assert cls() == [] or all(r["lines"] == [] for r in cls()), "안건이 없으면 분류하지 않는다"
+    assert reg.status(path)["agendaClassification"]["noAgendaStart"] is True
+
+    # 전체 묶음의 고침은 agendaId null 로 받는다
+    iid = un["summary"][0]["id"]
+    r = reg.receive_summary_edits(path, {"meetingId": mid, "edits": [{"agendaId": None, "itemId": iid, "action": "edit",
+                                                                       "text": "사람이 고친 전체 요약", "evidenceSeqs": [2], "rev": 1}]})
+    assert r["result"] == "accepted" and r["applied"] == 1, r
+    r = reg.receive_item_edits(path, {"meetingId": mid, "edits": [{"agendaId": None, "target": "opinion", "itemId": "hand-1", "action": "edit",
+                                                                    "text": "사람이 쓴 전체 의견", "kind": "OPINION", "evidenceSeqs": [3], "rev": 1}]})
+    assert r["result"] == "accepted" and r["applied"] == 1, r
+    assert reg.wait_idle(path) and pub.wait_idle()
+    b = boards()[-1]
+    assert [x["text"] for x in b["unassigned"]["summary"] if x["id"] == iid] == ["사람이 고친 전체 요약"]
+    assert [x["id"] for x in b["unassigned"]["opinions"] if x["edited"]] == ["hand-1"]
+
+    # 회의 중에 안건 추가: 앞 발언까지 새 안건으로 나누고, 같은 줄이 안건과 전체 묶음에 겹쳐 나오지 않는다
+    agenda = {"agendaId": 101, "position": 1, "title": "배포 일정", "decisionPoints": [{"decisionPointId": 1, "position": 1, "text": "배포 날짜를 정한다"}],
+              "addedDuringMeeting": True}
+    assert reg.receive_agendas(path, {"meetingId": mid, "version": 2, "agendas": [agenda]})["result"] == "accepted"
+    assert reg.wait_idle(path) and pub.wait_idle()
+    moved = {x["seq"] for r in cls() for x in r["lines"] if x["agendaId"] == 101}
+    assert moved == {1, 4}, cls()
+    b = boards()[-1]
+    a = by_agenda(b, 101)
+    assert a["summary"] and {q for x in a["summary"] for q in x["evidenceSeqs"]} <= {1, 4} and a["status"] is not None
+    for x in b["unassigned"]["summary"] + b["unassigned"]["opinions"] + b["unassigned"]["todos"]:
+        if not x["edited"]:
+            assert not set(x["evidenceSeqs"]) & {1, 4}, f"새 안건의 줄이 전체 묶음에도 남음: {x}"
+    assert "statusReason" not in b["unassigned"] and "decisionPoints" not in b["unassigned"], "전체 묶음은 결정 여부를 판정하지 않는다"
+
+    # 종료: 마지막 보드와 정리본에 전체 묶음이 담긴다. 전체 묶음은 미결 목록에 넣지 않는다
+    reg.receive_event(path, {"meetingId": mid, "event": "end", "atMs": 60000})
+    assert reg.wait_idle(path) and pub.wait_idle()
+    b = boards()[-1]
+    ts = b["todaySummary"]
+    assert ts["final"] is True and ts["unassigned"] == b["unassigned"] and [x["agendaId"] for x in ts["agendas"]] == [101], ts
+    assert all(x["agendaId"] == 101 for x in b["leftover"]["agendas"])
+    json.dumps(b)
+    # 예시 파일(agenda-board-unassigned-put.json)의 모양이 코드가 만드는 보드와 같다 (문서의 예시가 낡지 않게)
+    ex = load("agenda-board-unassigned-put.json")
+    assert set(ex) == set(b) and set(ex["unassigned"]) == set(b["unassigned"]) == {"summary", "opinions", "todos"}
+    assert set(ex["agendas"][0]) == set(a), "안건 칸의 모양도 같다"
+    row_keys = {"id", "text", "evidenceSeqs", "edited", "needsCheck"}
+    assert all(set(x) == row_keys for x in ex["unassigned"]["summary"] + b["unassigned"]["summary"])
+    assert all(set(x) == row_keys | {"kind"} for x in ex["unassigned"]["opinions"] + b["unassigned"]["opinions"])
+    ids = [x["id"] for x in ex["agendas"][0]["summary"] + ex["agendas"][0]["opinions"]] + \
+          [x["id"] for k in ("summary", "opinions", "todos") for x in ex["unassigned"][k]]
+    assert len(ids) == len(set(ids)), "예시의 항목 id 는 안건과 전체 묶음을 통틀어 겹치지 않는다"
+
+
 def test_today_summary_example():
     """예시 JSON(agenda-board-today-summary-put.json)이 실제 코드가 만드는 값과 같다 (문서의 예시가 낡지 않게) (AI-08)"""
     from agenda_today_summary import build_today_summary
@@ -2023,7 +2101,7 @@ def test_today_summary_example():
     meta = {"requestRev": ex["leftover"]["requestRev"], "final": ex["leftover"]["final"], "status_info": info}
     assert build_today_summary(meta, [(a["agendaId"], a) for a in ex["agendas"]]) == ex["todaySummary"], "예시와 코드가 다르다"
     ts = ex["todaySummary"]
-    assert set(ts) == {"requestRev", "final", "agendas"} and [x["agendaId"] for x in ts["agendas"]] == [a["agendaId"] for a in ex["agendas"]]
+    assert set(ts) == {"requestRev", "final", "agendas", "unassigned"} and [x["agendaId"] for x in ts["agendas"]] == [a["agendaId"] for a in ex["agendas"]]
     assert [(x["agendaId"], x["status"]) for x in ts["agendas"] if x["status"] != "DECIDED"] == [(x["agendaId"], x["status"]) for x in ex["leftover"]["agendas"]]
     assert any(x["status"] == "DECIDED" for x in ts["agendas"]) and any(x["todos"] for x in ts["agendas"]), "예시에 결정 안건과 할 일이 있다"
 
@@ -3087,6 +3165,7 @@ def main():
     test_agenda_today_summary_flow()
     test_agenda_today_summary_isolated()
     test_today_summary_example()
+    test_no_agenda_flow()
     test_decision_points_flow(cap)
     test_decision_points_examples()
     test_api_end_request()
@@ -3099,6 +3178,7 @@ def main():
           "주제 변경: 새 안건 제안 보드 전송, 무시와 재알림, 종료 시 거둠, 제목 실패 격리, 무시 요청 HTTP, "
           "미결 안건: 종료 버튼 목록, flush, 이어서 논의하기, 종료 시 마지막 값, 빈 목록, 실패 격리, 요청 HTTP, "
           "오늘 회의 요약: 정리본 칸, 이월 후보 일치, 이어서 논의하기로 거둠, 종료 시 마지막 값, 실패 격리, 모델 호출 동시 수 상한, "
+          "안건 없이 시작한 회의: 전체 묶음 보드, null 고침, 중간 추가 재분류, 종료 정리본, "
           "조용한 회의와 끝난 회의의 일꾼 정리)")
 
 

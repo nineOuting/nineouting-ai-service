@@ -39,7 +39,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from meeting_summary import validate_items, call_llm, parse_llm_json, mmss, squash  # noqa: E402
-from agenda_classifier import _clean  # noqa: E402
+from agenda_classifier import _clean, agenda_key  # noqa: E402
 from agenda_summarizer import _b36, check_corrections  # noqa: E402
 
 MAX_STREAK = 3                        # 연속 실패가 이만큼이면 이 기능을 멈춘다
@@ -214,10 +214,10 @@ class AgendaItemExtractor:
         gap = self.cfg.backchannel_gap_sec * 1000
         with c.lock:
             snap = [dict(ln) for ln in c.store.snapshot()]
-            keys = set(c.keys)
-            classified = {ln["id"] for ln in snap if ln["id"] in c.locks or ln["id"] in c.labels}
-            eff = {i: c._eff(i) for i in classified}
-            agendas = [dict(a) for a in c.agendas]
+            keys = c.board_keys()                            # 안건 없이 시작한 회의면 전체 묶음이 안건 하나처럼 들어 있다
+            eff = c.board_eff([ln["id"] for ln in snap])     # 담을 곳이 정해진 줄 -> 안건 key(전체 묶음 포함) 또는 None
+            classified = set(eff)
+            agendas = c.board_agendas()
             deleted = set(c.store.deleted)
             now_ms = c.now_ms
         rows, last_key, last_end = {}, None, None
@@ -246,12 +246,13 @@ class AgendaItemExtractor:
         reason 은 "stale" 또는 "not_edited"."""
         with self.c.lock:
             for e in edits:
-                self.c.orig.setdefault(str(e["agenda_id"]), e["agenda_id"])   # 안건 목록보다 먼저 와도 같은 타입으로 돌려주기 위해
+                if e["agenda_id"] is not None:
+                    self.c.orig.setdefault(str(e["agenda_id"]), e["agenda_id"])   # 안건 목록보다 먼저 와도 같은 타입으로 돌려주기 위해
         view = self._view()
         applied, ignored = 0, []
         with self.lock:
             for e in edits:
-                key, iid, rev = str(e["agenda_id"]), e["item_id"], e["rev"]
+                key, iid, rev = agenda_key(e["agenda_id"]), e["item_id"], e["rev"]     # agendaId 가 null 이면 전체 묶음
                 st = self.ag.setdefault(key, _new_state())
                 item = next((it for it in st["items"] if it["id"] == iid), None)
                 if e["action"] == "confirm":

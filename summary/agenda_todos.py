@@ -610,6 +610,25 @@ def selftest():
     feed(c, V2LINES, 9000)
     assert t.process() == 1 and len(items(t)) == 1 and t.calls == 1
 
+    # 15-1) 안건 없이 시작한 회의 (no-agenda-contract.md): 전체 묶음의 할 일도 뽑는다. 고침은 agendaId null 로 온다
+    from agenda_classifier import UNASSIGNED as BUNDLE     # 이 파일의 UNASSIGNED 는 담당자 미정 표시라 이름을 바꿔 쓴다
+    seen = []
+    c, t = fresh(agendas=(), llm=lambda u: seen.append(u) or echo_llm(u), roster=ROSTER)
+    c.set_agendas(1, [])
+    feed(c, [L1, L2], 5000)
+    assert t.process() == 1 and "제목: 안건 없음" in seen[-1]
+    b = t.board_items()
+    assert set(b) == {BUNDLE} and b[BUNDLE] and b[BUNDLE][0]["evidenceSeqs"] == [1], b
+    iid = b[BUNDLE][0]["id"]
+    r = t.apply_edits([{"agenda_id": None, "item_id": iid, "action": "edit", "task": "고친 할 일", "assignee_name": None,
+                        "assignee_user_id": None, "due_text": None, "evidence_seqs": [1], "rev": 1}])
+    assert r == {"applied": 1, "ignored": []}, r
+    assert [x["task"] for x in t.board_items()[BUNDLE] if x["id"] == iid] == ["고친 할 일"]
+    c, t = fresh()
+    feed(c, [L1], 5000)
+    t.process()
+    assert set(t.board_items()) == {"a1", "a2"}, "안건을 두고 시작한 회의에는 전체 묶음이 없다"
+
     # 16) 로그에는 전사, 이름, 할 일 문장이 남지 않는다
     logging.getLogger("ai-service").removeHandler(h)
     text = "\n".join(records)

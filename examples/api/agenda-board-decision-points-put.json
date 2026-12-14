@@ -110,6 +110,7 @@
       "todos": []
     }
   ],
+  "unassigned": null,
   "offTopic": null,
   "leftover": null,
   "todaySummary": null

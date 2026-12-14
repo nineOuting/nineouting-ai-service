@@ -28,6 +28,9 @@ minutes-service 는 재료를 최대 10분 기다린다(source-wait). 이 시간
   python -m server.try_timing ... --provider openai --model gpt-6-luna --dev --max-minutes 5 --draft --estimate-only
   # 회의록 초안까지 이어서 (유료, 파이프라인 + 초안 호출)
   python -m server.try_timing ... --provider openai --model gpt-6-luna --dev --paid-ok --max-minutes 5 --draft
+  # 안건 없이 시작한 회의 (빈 안건 목록). --add-agendas-at 을 주면 --agendas 의 안건을 그 분(分)마다 하나씩 회의 중 추가로 보낸다
+  python -m server.try_timing --transcript ... --no-agenda --board-out data/x/board.json --speed 0
+  python -m server.try_timing --transcript ... --agendas ... --no-agenda --add-agendas-at 5,12,20,25 --speed 0
   # 설정을 바꿔 비교 (여러 번 쓸 수 있다)
   python -m server.try_timing ... --provider openai --model gpt-6-luna --paid-ok --set AGENDA_PARALLEL=1 --set BATCH_COALESCE_MAX=8
 
@@ -50,7 +53,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from server import service as svc  # noqa: E402  (summary/ 를 sys.path 에 넣는다)
-from server.publisher import AGENDA_BOARD  # noqa: E402
+from server.publisher import AGENDA_BOARD, AGENDA_CLASSIFICATION  # noqa: E402
 from meeting_summary import load_jsonl_as_protocol_lines, make_batches  # noqa: E402
 from minutes.draft import make_draft  # noqa: E402
 from minutes.materials import build_materials  # noqa: E402
@@ -85,14 +88,22 @@ class CapturePublisher:
         self.final_at = None             # 최종 보드가 처음 온 시각 (monotonic)
         self.first_today_at = None       # todaySummary 가 처음 담긴 보드가 온 시각 (종료 버튼 요청 때 오는 값 포함)
         self.final_ts = None             # 최종 todaySummary (--draft 가 초안 요청을 만들 때 쓴다)
+        self.last = None                 # 마지막 보드 (--board-out 으로 저장한다)
+        self.labels = {}                 # 줄 번호 -> 마지막으로 받은 분류 결과 agendaId (null 은 해당 없음). --board-out 과 함께 저장한다
 
     def submit(self, meeting_id, payload, kind=None):
+        if kind == AGENDA_CLASSIFICATION:
+            with self.lock:
+                for x in payload.get("lines", []):
+                    self.labels[x["seq"]] = x["agendaId"]
+            return
         if kind != AGENDA_BOARD:
             return
         now = time.monotonic()
         ts = payload.get("todaySummary") if isinstance(payload, dict) else None
         with self.lock:
             self.boards += 1
+            self.last = json.loads(json.dumps(payload))
             if ts:
                 self.first_today_at = self.first_today_at or now
                 if ts.get("final") and self.final_at is None:
@@ -231,7 +242,10 @@ def fmt(sec):
 def main():
     ap = argparse.ArgumentParser(description="종료 처리 시간 재기 (회의록 생성 1단계)")
     ap.add_argument("--transcript", required=True, help="전사 jsonl (data/eval_v2/a_1014_mentor.jsonl 같은 평가용 파일)")
-    ap.add_argument("--agendas", required=True, help="안건 목록 JSON (agendas-put 형식)")
+    ap.add_argument("--agendas", help="안건 목록 JSON (agendas-put 형식). --no-agenda 만 쓸 때는 없어도 된다")
+    ap.add_argument("--no-agenda", action="store_true", help="안건 없이 시작한 회의로 보낸다 (처음에 빈 안건 목록)")
+    ap.add_argument("--add-agendas-at", help="--no-agenda 와 함께: 쉼표로 나눈 분(分). 그때마다 --agendas 의 안건을 순서대로 하나씩 회의 중 추가로 보낸다")
+    ap.add_argument("--board-out", help="마지막 보드 전체를 저장할 경로. 요약 내용이 들어 있으니 커밋하지 않는 폴더(data/)에 둔다")
     ap.add_argument("--speed", type=float, default=1.0, help="1=실시간(기본), 10=10배 빠르게, 0=기다리지 않고 한꺼번에")
     ap.add_argument("--period", type=int, default=20, help="묶음 간격(초). 실제 STT 는 20초")
     ap.add_argument("--max-minutes", type=float, help="전사의 앞쪽 이 분량만 쓴다 (비용을 줄인다. 호출 수와 걸리는 시간이 길이에 비례한다)")
@@ -278,9 +292,26 @@ def main():
         if not batches:
             sys.exit("--max-minutes 가 너무 작아 쓸 묶음이 없습니다")
         lines = [ln for b in batches for ln in b["lines"]]
-    with open(a.agendas, encoding="utf-8") as f:
-        agendas_msg = json.load(f)
+    if a.agendas:
+        with open(a.agendas, encoding="utf-8") as f:
+            agendas_msg = json.load(f)
+    elif a.no_agenda and not a.add_agendas_at:
+        agendas_msg = {"version": 1, "agendas": []}
+    else:
+        sys.exit("--agendas 가 필요합니다 (--no-agenda 만 쓸 때만 뺄 수 있다)")
     agendas_msg["meetingId"] = MID
+    add_plan = []                                          # [(보낼 음성 시각 ms, 안건 목록 본문)]
+    if a.add_agendas_at:
+        if not a.no_agenda:
+            sys.exit("--add-agendas-at 은 --no-agenda 와 함께 씁니다")
+        mins = [float(x) for x in a.add_agendas_at.split(",") if x.strip()]
+        src = agendas_msg["agendas"]
+        if len(mins) > len(src):
+            sys.exit(f"--add-agendas-at 이 안건 수({len(src)})보다 많습니다")
+        for i, mn in enumerate(mins, 1):
+            add_plan.append((int(mn * 60000), {"meetingId": MID, "version": i + 1,
+                                               "agendas": [dict(x, addedDuringMeeting=True) for x in src[:i]]}))
+    first_msg = {"meetingId": MID, "version": 1, "agendas": []} if a.no_agenda else agendas_msg
     duration = batches[-1]["sent_ms"] / 1000
     est_calls, est_krw = estimate(duration / 60, a.draft)
     if provider != "echo" or a.estimate_only:
@@ -311,10 +342,26 @@ def main():
     lg.propagate = False                                   # 로그는 화면에 쏟지 않는다 (개수만 센다)
     lg.addHandler(Count())
 
+    # 작업별 토큰 (비용 계산용). 서버 지표 훅과 같은 자리에 건다
+    tokens, tok_lock = {}, threading.Lock()
+
+    def usage(provider_, model_, task, tin, tout):
+        with tok_lock:
+            t = tokens.setdefault(task or "unknown", {"calls": 0, "in": 0, "out": 0, "cacheRead": 0})
+            t["calls"] += 1
+            t["in"] += int(tin or 0)
+            t["out"] += int(tout or 0)
+
+    def cache_usage(provider_, model_, task, read, write):
+        with tok_lock:
+            tokens.setdefault(task or "unknown", {"calls": 0, "in": 0, "out": 0, "cacheRead": 0})["cacheRead"] += int(read or 0)
+    import meeting_summary
+    meeting_summary.USAGE_HOOK, meeting_summary.CACHE_HOOK = usage, cache_usage
+
     cap = CapturePublisher()
     reg = svc.Registry(svc.cfg_from_env(), publisher=cap)
     reg.receive_event(MID, {"meetingId": MID, "event": "start", "atMs": 0})
-    reg.receive_agendas(MID, agendas_msg)
+    reg.receive_agendas(MID, first_msg)
 
     shown = {k: os.environ[k] for k in SHOWN if k in os.environ}
     print(f"전사 {len(lines)}줄, 길이 약 {fmt(duration)}, 묶음 {len(batches)}개({a.period}초 간격)")
@@ -327,6 +374,10 @@ def main():
             wait = start + (b["sent_ms"] / 1000) / a.speed - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
+        while add_plan and add_plan[0][0] <= b["sent_ms"]:
+            at, body = add_plan.pop(0)
+            r = reg.receive_agendas(MID, body)
+            print(f"  안건 추가: {len(body['agendas'])}개째 (음성 {at / 60000:.1f}분, {r.get('result')})")
         msg = {"meetingId": MID, "batch": b["seq"], "lines": [to_backend_line(x) for x in b["lines"]], "edits": []}
         r = reg.receive_batch(MID, msg)
         if r.get("result") != "accepted":
@@ -365,7 +416,13 @@ def main():
                         "p95Sec": round(pct(batch_passes, 0.95), 1), "maxSec": round(max(batch_passes, default=0), 1)},
         "endPassSec": [round(x, 1) for x in end_passes], "mergedPasses": len(merged), "mergedBatchesTotal": sum(merged),
         "llmCalls": calls, "errors": stt["errors"], "boards": cap.boards,
+        "noAgenda": a.no_agenda, "addAgendasAt": a.add_agendas_at, "tokens": tokens,
     }
+    last = cap.last or {}
+    un = last.get("unassigned")
+    result["finalBoard"] = {"agendas": len(last.get("agendas", [])),
+                            "agendaSummary": sum(len(x["summary"]) for x in last.get("agendas", [])),
+                            "unassigned": None if un is None else {k: len(un[k]) for k in ("summary", "opinions", "todos")}}
     print("\n=== 결과 (숫자만, 전사 내용 없음) ===")
     if final_sec is None:
         print(f"① 종료 신호 -> 최종 보드: {a.timeout:.0f}초 안에 나오지 않음 (10분 한도 {SOURCE_WAIT_SEC}초 초과)")
@@ -377,6 +434,15 @@ def main():
     print(f"묶음 처리(패스) {bp['n']}회: 평균 {bp['meanSec']}초, p95 {bp['p95Sec']}초, 최대 {bp['maxSec']}초 (묶음은 {a.period}초마다 옴)")
     print(f"종료 패스: {result['endPassSec']}초, 묶음을 합쳐서 처리한 패스 {len(merged)}회(합쳐진 묶음 {sum(merged)}개)")
     print(f"모델 호출 수: {calls}, 오류 {stt['errors']}")
+    tin = sum(t["in"] for t in tokens.values())
+    tout = sum(t["out"] for t in tokens.values())
+    print(f"토큰: 입력 {tin:,}, 출력 {tout:,} (작업별 {tokens})")
+    print(f"마지막 보드: {result['finalBoard']}")
+    if a.board_out and cap.last is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(a.board_out)), exist_ok=True)
+        with open(a.board_out, "w", encoding="utf-8") as f:
+            json.dump({**cap.last, "_labels": {str(k): v for k, v in sorted(cap.labels.items())}}, f, ensure_ascii=False, indent=2)
+        print(f"마지막 보드를 {a.board_out} 에 저장했습니다 (요약 내용 포함, 커밋 금지)")
     if a.draft:
         if cap.final_ts is None:
             print("\n최종 보드가 없어 초안을 만들지 않습니다")

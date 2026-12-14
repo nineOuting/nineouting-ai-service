@@ -204,6 +204,13 @@ def adapt_corrections(msg):
     return {"meeting_id": meeting_id, "meeting_id_raw": raw_id, "corrections": out}
 
 
+def _agenda_or_null(e, where):
+    """수정 요청의 agendaId. null 이면 전체 묶음(unassigned)의 항목이다 (no-agenda-contract.md 4장). 키가 아예 없으면 실수로 보고 거절한다."""
+    if "agendaId" not in e:
+        raise AdapterError(f"{where}: 'agendaId' 가 없음 (전체 묶음이면 null)")
+    return None if e["agendaId"] is None else _need(e, "agendaId", (str, int), where)
+
+
 def adapt_summary_edits(msg):
     """사람이 고친 요약 (agenda-summary-contract.md 5장) -> {"meeting_id", "edits"}.
     edit 은 text 와 evidenceSeqs(1개 이상)가 필수이고, confirm 은 없어도 된다."""
@@ -214,7 +221,7 @@ def adapt_summary_edits(msg):
         if not isinstance(e, dict):
             raise AdapterError("edits: 항목이 객체가 아님")
         where = f"summary edit itemId={e.get('itemId', '?')}"
-        aid = _need(e, "agendaId", (str, int), where)
+        aid = _agenda_or_null(e, where)
         iid = _need(e, "itemId", str, where)
         if not iid:
             raise AdapterError(f"{where}: 'itemId' 가 비어 있음")
@@ -303,7 +310,7 @@ def adapt_item_edits(msg):
         if not isinstance(e, dict):
             raise AdapterError("edits: 항목이 객체가 아님")
         where = f"item edit itemId={e.get('itemId', '?')}"
-        aid = _need(e, "agendaId", (str, int), where)
+        aid = _agenda_or_null(e, where)
         target = _need(e, "target", str, where)
         if target not in ("opinion", "todo"):
             raise AdapterError(f"{where}: 'target' 은 opinion 또는 todo 여야 함 ({target})")
@@ -518,8 +525,10 @@ def selftest():
     _DROP = object()
     for change in ({"action": "delete"}, {"text": _DROP}, {"text": "  "}, {"evidenceSeqs": _DROP}, {"evidenceSeqs": []},
                    {"evidenceSeqs": ["1"]}, {"evidenceSeqs": [True]}, {"rev": "1"}, {"rev": _DROP}, {"itemId": ""},
-                   {"itemId": 5}, {"agendaId": None}, {"agendaId": _DROP}, {"action": _DROP}):
+                   {"itemId": 5}, {"agendaId": True}, {"agendaId": _DROP}, {"action": _DROP}):
         bad_edit(**change)
+    un = adapt_summary_edits({"meetingId": "m", "edits": [{"agendaId": None, "itemId": "i", "action": "confirm", "rev": 1}]})
+    assert un["edits"][0]["agenda_id"] is None, "agendaId 가 null 이면 전체 묶음의 문장"
     for bad in ({"meetingId": "m"}, {"meetingId": "m", "edits": {}}, {"meetingId": "m", "edits": ["x"]}, {"edits": []}):
         try:
             adapt_summary_edits(bad)
@@ -580,10 +589,11 @@ def selftest():
             return
         raise SystemExit(f"잘못된 고친 의견·할 일을 못 잡음: {change}")
     for change in ({"target": "summary"}, {"target": _DROP}, {"action": "delete"}, {"action": _DROP}, {"itemId": ""}, {"itemId": 5},
-                   {"agendaId": None}, {"agendaId": _DROP}, {"rev": "1"}, {"rev": _DROP}, {"evidenceSeqs": _DROP},
+                   {"agendaId": True}, {"agendaId": _DROP}, {"rev": "1"}, {"rev": _DROP}, {"evidenceSeqs": _DROP},
                    {"evidenceSeqs": []}, {"evidenceSeqs": ["1"]}, {"evidenceSeqs": [True]}):
         bad_item(oko, **change)
         bad_item(okt, **change)
+    assert adapt_item_edits({"meetingId": "m", "edits": [dict(okt, agendaId=None)]})["edits"][0]["agenda_id"] is None, "전체 묶음의 할 일"
     for change in ({"text": _DROP}, {"text": "  "}, {"kind": _DROP}, {"kind": "MAYBE"}, {"kind": 5}):
         bad_item(oko, **change)
     for change in ({"task": _DROP}, {"task": "  "}, {"assigneeName": 5}, {"dueText": 5}, {"assigneeUserId": True},

@@ -261,6 +261,7 @@ class SummarizeCfg:
         self.max_calls = 300          # 회의당 모델 호출 상한 (비용을 추정한 뒤 정한다)
         self.max_lines = 200          # 한 번에 모델에 주는 줄 수 (넘으면 가장 최근 줄)
         self.prompt_version = "v1"     # v1: 현행(받아쓰기 오류를 고쳐 쓰지 않음), v2: 맥락 교정 + 정정 목록. 평가를 통과하기 전에는 v1
+        self.unassigned_segment_sec = 300   # 전체 묶음 요약을 나누는 회의 시간 구간(음성 시간 초). 구간마다 max_sentences 를 쓴다. 0 이면 나누지 않는다
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError(f"알 수 없는 설정: {k}")
@@ -307,6 +308,7 @@ class AgendaSummarizer:
         self.today_built = False      # 마지막으로 낸 보드에 정리본(todaySummary)이 있었나 (상태 조회용)
         self.today_counts = today_counts(None)
         self.today_failures = 0       # 정리본을 만들다 실패한 횟수. 실패하면 그 보드의 정리본만 null 로 낸다
+        self.seg_n = 0                # 전체 묶음 구간의 가장 큰 번호 (줄어들지 않는다. 구간이 사라져 고친 문장이 지워지지 않게)
 
     # ---------------- 분류기에서 읽기 ----------------
     def _view(self):
@@ -315,7 +317,7 @@ class AgendaSummarizer:
         with c.lock:
             snap = c.store.snapshot()
             kept, _dropped, _text = build_input(snap)
-            return {
+            view = {
                 "agendas": c.board_agendas(),                     # 안건 없이 시작한 회의면 끝에 전체 묶음이 붙는다
                 "keys": c.board_keys(),
                 "kept": [dict(ln) for ln in kept],
@@ -326,6 +328,36 @@ class AgendaSummarizer:
                 "current": c._current_key(),
                 "ids": {a["key"]: c._id(a["key"]) for a in c.agendas},
             }
+        return self._split_bundle(view)
+
+    def _split_bundle(self, view):
+        """전체 묶음을 회의 시간 구간(unassigned_segment_sec)마다 안건 하나처럼 나눈다 (SCRUM-508).
+        구간 key 는 UNASSIGNED#번호, 줄은 시작 시각으로 구간이 정해진다. 새 줄이 들어온 구간만 다시 요약하고, 줄이 다른 안건으로
+        옮겨 가도 다른 구간은 그대로다. 보드에서는 모든 구간의 문장을 합쳐 unassigned.summary 로 낸다."""
+        seg_ms = self.cfg.unassigned_segment_sec * 1000
+        if seg_ms <= 0 or UNASSIGNED not in view["keys"]:
+            return view
+        by_id = view["by_id"]
+        last = max((v["start_ms"] for v in by_id.values()), default=0)
+        self.seg_n = max(self.seg_n, int(last // seg_ms))
+        base = next(a for a in view["agendas"] if a["key"] == UNASSIGNED)
+        segs = [dict(base, key=_seg_key(i), position=base["position"] + i,
+                     title=f"{base['title']}, {mmss(i * seg_ms)}~{mmss((i + 1) * seg_ms)} 구간") for i in range(self.seg_n + 1)]
+        view["agendas"] = [a for a in view["agendas"] if a["key"] != UNASSIGNED] + segs
+        view["keys"] = (view["keys"] - {UNASSIGNED}) | {a["key"] for a in segs}
+        view["eff"] = {i: (_seg_key(int(by_id[i]["start_ms"] // seg_ms)) if k == UNASSIGNED else k) for i, k in view["eff"].items()}
+        return view
+
+    def _bundle_key(self, item_id, evidence, view):
+        """agendaId 가 null 인 고침을 둘 구간. 이미 있는 문장이면 그 구간, 아니면 근거 줄 중 가장 이른 줄의 구간(줄이 아직 없으면 첫 구간)."""
+        seg_ms = self.cfg.unassigned_segment_sec * 1000
+        if seg_ms <= 0:
+            return UNASSIGNED
+        for k, st in self.ag.items():
+            if _is_bundle(k) and any(it["id"] == item_id for it in st["items"]):
+                return k
+        starts = [view["by_id"][x]["start_ms"] for x in evidence or () if x in view["by_id"]]
+        return _seg_key(int(min(starts) // seg_ms)) if starts else _seg_key(0)
 
     # ---------------- 사람이 고친 요약 ----------------
     def apply_edits(self, edits):
@@ -340,6 +372,8 @@ class AgendaSummarizer:
         with self.lock:
             for e in edits:
                 key, iid, rev = agenda_key(e["agenda_id"]), e["item_id"], e["rev"]
+                if key == UNASSIGNED:
+                    key = self._bundle_key(iid, e.get("evidence_seqs"), view)
                 st = self.ag.setdefault(key, _new_state())
                 item = next((it for it in st["items"] if it["id"] == iid), None)
                 if e["action"] == "confirm":
@@ -604,14 +638,14 @@ class AgendaSummarizer:
                 return None
             self._refresh_flags(view)
             by_id = view["by_id"]
-            agendas, ents, unassigned = [], [], None
+            agendas, ents, unassigned, bundle = [], [], None, None
+            first = lambda it: min((by_id[s]["start_ms"] for s in it["evidence"] if s in by_id), default=float("inf"))
             for a in view["agendas"]:
                 st = self.ag.get(a["key"]) or _new_state()
                 rows = [it for it in st["items"] if it["evidence"]]
-                rows.sort(key=lambda it: min((by_id[s]["start_ms"] for s in it["evidence"] if s in by_id), default=float("inf")))
-                if a["key"] == UNASSIGNED:                   # 전체 묶음: 안건이 아니라 unassigned 칸으로 낸다. 상태·결정할 사항은 없다
-                    unassigned = {"summary": [self._board_row(it) for it in rows],
-                                  "opinions": list((opinions or {}).get(UNASSIGNED, [])), "todos": list((todos or {}).get(UNASSIGNED, []))}
+                rows.sort(key=first)
+                if _is_bundle(a["key"]):                     # 전체 묶음(구간들): 안건이 아니라 unassigned 칸으로 낸다. 상태·결정할 사항은 없다
+                    bundle = (bundle or []) + rows
                     continue
                 si = (status_info or {}).get(a["key"])
                 ent = {"agendaId": view["ids"][a["key"]], "status": si["status"] if si else None,
@@ -623,6 +657,10 @@ class AgendaSummarizer:
                     ent["decisionPoints"] = [{**p, "evidenceSeqs": list(p["evidenceSeqs"])} for p in (si or {}).get("points", [])]
                 agendas.append(ent)
                 ents.append((a["key"], ent))
+            if bundle is not None:
+                bundle.sort(key=first)
+                unassigned = {"summary": [self._board_row(it) for it in bundle],
+                              "opinions": list((opinions or {}).get(UNASSIGNED, [])), "todos": list((todos or {}).get(UNASSIGNED, []))}
             lf = build_leftover(leftover, ents) if leftover else None
             ts = None
             if leftover:
@@ -658,10 +696,20 @@ class AgendaSummarizer:
         """상태 조회용. 전사 내용, 안건 제목, 요약 문장은 넣지 않는다."""
         with self.lock:
             items = [it for st in self.ag.values() for it in st["items"]]
-            return {"agendas": len(self.ag), "sentences": len(items), "edited": sum(1 for it in items if it["edited"]),
+            n_ag = sum(1 for k in self.ag if not _is_bundle(k)) + (1 if any(_is_bundle(k) for k in self.ag) else 0)   # 구간들은 묶음 하나로 센다
+            return {"agendas": n_ag, "sentences": len(items), "edited": sum(1 for it in items if it["edited"]),
                     "needsCheck": sum(1 for it in items if it["needs_check"]),
                     "warned": sum(1 for it in items if it.get("warns")),
                     "calls": self.calls, "errors": self.errors, "halted": self.halted}
+
+
+def _seg_key(i):
+    return f"{UNASSIGNED}#{i}"
+
+
+def _is_bundle(key):
+    """전체 묶음의 key 인가 (나누지 않은 UNASSIGNED 또는 구간 UNASSIGNED#번호)."""
+    return key == UNASSIGNED or (isinstance(key, str) and key.startswith(UNASSIGNED + "#"))
 
 
 def _b36(n):
@@ -1307,6 +1355,49 @@ def selftest():
     b = s.take_board()
     assert b is None or b["unassigned"] is None
     json.dumps(b)
+
+    # 17-7) 전체 묶음을 회의 시간 구간으로 나눠 요약한다 (SCRUM-508). 구간마다 문장 상한, 새 줄이 들어온 구간만 다시 요약
+    seen = []
+    spy = lambda u: (seen.append(u), echo_llm(u))[1]
+    seg_lines = [ln(1, 0, "배포는 목요일로 하죠"), ln(2, 20000, "점심은 김밥으로 해요"),          # 구간 0 (0~3분)
+                 ln(3, 190000, "주말에 등산을 가요"), ln(4, 200000, "회의실 예약은 제가 할게요"),   # 구간 1 (3~6분)
+                 ln(5, 370000, "다음 주 휴가 계획이 있어요"), ln(6, 380000, "사내 행사가 있대요")]  # 구간 2 (6~9분)
+    c, s = fresh(agendas=(), llm=spy, sum_kw={"unassigned_segment_sec": 180})
+    c.set_agendas(1, [])
+    feed(c, seg_lines, 381000)
+    assert s.process() == 3, "구간마다 따로 요약한다"
+    assert [("00:00~03:00 구간" in u, "03:00~06:00 구간" in u, "06:00~09:00 구간" in u) for u in seen[-3:]] == \
+        [(True, False, False), (False, True, False), (False, False, True)], "구간마다 그 구간의 줄만 준다"
+    assert all(u.count("\n[") <= 4 for u in seen[-3:]) and "[3] " not in seen[-3], "구간 하나에는 그 구간의 줄 2개만 들어간다"
+    b = s.take_board()
+    rows = b["unassigned"]["summary"]
+    assert [x["evidenceSeqs"] for x in rows] == [[1, 2], [3, 4], [5, 6]], rows
+    assert s.info()["agendas"] == 1, "구간들은 묶음 하나로 센다"
+    feed(c, [ln(7, 390000, "행사 장소는 강당이래요"), ln(8, 400000, "행사 시간은 오후래요")], 401000)
+    n = len(seen)
+    assert s.process() == 1 and "06:00~09:00 구간" in seen[n], "새 줄이 들어온 마지막 구간만 다시 요약한다"
+    # 고친 문장은 그 문장이 있던 구간에 남고, 확인도 구간을 찾아간다
+    iid = s.take_board()["unassigned"]["summary"][1]["id"]
+    assert s.apply_edits([{"agenda_id": None, "item_id": iid, "action": "edit", "text": "사람이 쓴 전체 문장", "evidence_seqs": [3, 4], "rev": 1}])["applied"] == 1
+    assert any(it["id"] == iid and it["edited"] for it in s.ag[_seg_key(1)]["items"])
+    new = s.apply_edits([{"agenda_id": None, "item_id": "hand-9", "action": "edit", "text": "사람이 쓴 전체 문장", "evidence_seqs": [6, 5], "rev": 1}])
+    assert new["applied"] == 1 and any(it["id"] == "hand-9" for it in s.ag[_seg_key(2)]["items"]), "새 고침은 근거 줄의 구간에 둔다"
+    s.process()
+    # 회의 중 안건 추가: 옮겨 간 줄이 있는 구간만 다시 요약하고, 다른 구간과 고친 문장은 그대로
+    c.set_agendas(2, [dict(A1, added=True)])
+    c.process()
+    n = len(seen)
+    assert s.process() == 2 and "제목: 배포 일정" in "".join(seen[n:]) and "00:00~03:00 구간" in "".join(seen[n:]), "새 안건과 줄이 빠진 구간 0만"
+    b = s.take_board()
+    assert [x["evidenceSeqs"] for x in b["unassigned"]["summary"] if x["id"] == iid] == [[3, 4]] and board_of(b, "a1")["summary"]
+    assert 1 not in {q for x in b["unassigned"]["summary"] for q in x["evidenceSeqs"]}, "옮겨 간 줄은 전체 묶음에서 빠진다"
+    # 0 이면 나누지 않는다 (회의 전체를 한 번에)
+    seen.clear()
+    c, s = fresh(agendas=(), llm=spy, sum_kw={"unassigned_segment_sec": 0})
+    c.set_agendas(1, [])
+    feed(c, seg_lines, 381000)
+    assert s.process() == 1 and "구간" not in seen[0] and "[6] " in seen[0]
+    assert set(s.ag) == {UNASSIGNED}
 
     # 18) 로그에는 전사, 안건 제목, 요약 문장이 남지 않는다
     logging.getLogger("ai-service").removeHandler(h)

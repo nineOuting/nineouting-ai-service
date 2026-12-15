@@ -302,7 +302,8 @@ def _opt_str(d, key, where):
 
 def adapt_item_edits(msg):
     """사람이 고친 의견·할 일 (agenda-opinions-contract.md 5장) -> {"meeting_id", "edits"}.
-    edit 은 evidenceSeqs(1개 이상)가 필수이고, 의견은 text·kind, 할 일은 task 가 필수다. confirm 은 없어도 된다."""
+    edit 은 evidenceSeqs 가 필수이고, 의견은 text·kind, 할 일은 task 가 필수다. confirm 은 없어도 된다.
+    의견의 evidenceSeqs 는 1개 이상, 할 일은 빈 배열도 된다 (사람이 회의 중 직접 추가한 할 일은 근거 발언이 없다)."""
     meeting_id, raw_id = _meeting_id(msg, "item-edits")
     items = _need(msg, "edits", list, "edits")
     out = []
@@ -323,8 +324,10 @@ def adapt_item_edits(msg):
         row = {"agenda_id": aid, "target": target, "item_id": iid, "action": action, "rev": _need(e, "rev", int, where)}
         if action == "edit":
             ev = _need(e, "evidenceSeqs", list, where)
-            if not ev or any(isinstance(x, bool) or not isinstance(x, int) for x in ev):
-                raise AdapterError(f"{where}: 'evidenceSeqs' 는 1개 이상의 정수 배열이어야 함")
+            if any(isinstance(x, bool) or not isinstance(x, int) for x in ev):
+                raise AdapterError(f"{where}: 'evidenceSeqs' 는 정수 배열이어야 함")
+            if not ev and target == "opinion":
+                raise AdapterError(f"{where}: 의견의 'evidenceSeqs' 는 1개 이상이어야 함")
             row["evidence_seqs"] = ev
             if target == "opinion":
                 text = _need(e, "text", str, where)
@@ -590,9 +593,12 @@ def selftest():
         raise SystemExit(f"잘못된 고친 의견·할 일을 못 잡음: {change}")
     for change in ({"target": "summary"}, {"target": _DROP}, {"action": "delete"}, {"action": _DROP}, {"itemId": ""}, {"itemId": 5},
                    {"agendaId": True}, {"agendaId": _DROP}, {"rev": "1"}, {"rev": _DROP}, {"evidenceSeqs": _DROP},
-                   {"evidenceSeqs": []}, {"evidenceSeqs": ["1"]}, {"evidenceSeqs": [True]}):
+                   {"evidenceSeqs": ["1"]}, {"evidenceSeqs": [True]}, {"evidenceSeqs": None}):
         bad_item(oko, **change)
         bad_item(okt, **change)
+    bad_item(oko, evidenceSeqs=[])                           # 의견은 근거가 있어야 한다
+    r = adapt_item_edits({"meetingId": "m", "edits": [dict(okt, evidenceSeqs=[])]})["edits"][0]
+    assert r["evidence_seqs"] == [] and r["task"] == "일", "사람이 직접 추가한 할 일은 근거가 비어도 된다"
     assert adapt_item_edits({"meetingId": "m", "edits": [dict(okt, agendaId=None)]})["edits"][0]["agenda_id"] is None, "전체 묶음의 할 일"
     for change in ({"text": _DROP}, {"text": "  "}, {"kind": _DROP}, {"kind": "MAYBE"}, {"kind": 5}):
         bad_item(oko, **change)

@@ -508,7 +508,7 @@ class AgendaItemExtractor:
             out = {}
             for a in view["agendas"]:
                 st = self.ag.get(a["key"]) or _new_state()
-                rows = self._sort_items([it for it in st["items"] if it["evidence"]], view["by_id"])
+                rows = self._sort_items([it for it in st["items"] if it["evidence"] or it["edited"]], view["by_id"])   # 사람이 직접 추가한 할 일은 근거가 없어도 낸다
                 out[a["key"]] = [self._board_item(it) for it in rows]
             return out
 

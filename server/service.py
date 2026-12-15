@@ -191,7 +191,8 @@ def opinion_cfg_from_env(env=None, cfg=None):
     """환경변수 -> 안건 의견 정리 설정. 모델은 요약과 같은 LLM_PROVIDER, LLM_MODEL 을 쓴다.
     AGENDA_OPINION_REFRESH_SEC(새 줄이 1개일 때 기다리는 시간, 기본 60초), AGENDA_OPINION_MIN_LINES(호출을 시작하는 안건 줄 수, 기본 4),
     MAX_AGENDA_OPINION_CALLS_PER_MEETING(회의당 호출 상한, 기본 300),
-    AGENDA_OPINION_PROMPT(의견 프롬프트 버전, 기본 v1. v2 는 받아쓰기 오류 맥락 교정 + 숫자 표기 그대로. 값이 틀리면 ConfigError)
+    AGENDA_OPINION_PROMPT(의견 프롬프트 버전, 기본 v1. v2 는 받아쓰기 오류 맥락 교정 + 숫자 표기 그대로, v3 는 사실·현황도 근거로 담고
+    풀린 우려·답이 나온 질문을 우려·질문으로 두지 않음. 값이 틀리면 ConfigError)
     """
     env = os.environ if env is None else env
     cfg = cfg or cfg_from_env(env)
@@ -210,7 +211,8 @@ def opinion_cfg_from_env(env=None, cfg=None):
 def todo_cfg_from_env(env=None, cfg=None):
     """환경변수 -> 안건 할 일 추출 설정. 모델은 요약과 같은 LLM_PROVIDER, LLM_MODEL 을 쓴다.
     AGENDA_TODO_REFRESH_SEC(새 줄이 1개일 때 기다리는 시간, 기본 60초), MAX_AGENDA_TODO_CALLS_PER_MEETING(회의당 호출 상한, 기본 300),
-    AGENDA_TODO_PROMPT(할 일 프롬프트 버전, 기본 v1. v2 는 받아쓰기 오류 맥락 교정 + 숫자 표기 그대로. 값이 틀리면 ConfigError)
+    AGENDA_TODO_PROMPT(할 일 프롬프트 버전, 기본 v1. v2 는 받아쓰기 오류 맥락 교정 + 숫자 표기 그대로, v3 는 일하는 방식에 대한 말과
+    이미 해 둔 일을 빼고 문장에 설명을 섞지 않음. 값이 틀리면 ConfigError)
     """
     env = os.environ if env is None else env
     cfg = cfg or cfg_from_env(env)

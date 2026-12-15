@@ -45,8 +45,10 @@ from agenda_summarizer import _b36, check_corrections  # noqa: E402
 MAX_STREAK = 3                        # 연속 실패가 이만큼이면 이 기능을 멈춘다
 
 # 프롬프트 버전: v1 = 현행(받아쓰기 오류를 고쳐 쓰지 않고 원문을 「」로 인용), v2 = 안건 요약 v8처럼 앞뒤 줄의 맥락으로 고쳐 쓰고
-# 정정 목록(corrections)을 코드가 검사하며, 숫자·날짜·요일은 「」 없이 전사 표기 그대로 쓴다. 평가를 거치기 전에는 기본값이 v1이다.
-ITEM_PROMPT_VERSIONS = ("v1", "v2")
+# 정정 목록(corrections)을 코드가 검사하며, 숫자·날짜·요일은 「」 없이 전사 표기 그대로 쓴다. v3 = v1 에서 기능마다 내용 규칙을 고친 것
+# (의견: 논의에 나온 사실·현황도 근거로, 풀린 우려·답이 나온 질문은 우려·질문으로 두지 않음 / 할 일: 일하는 방식에 대한 말은 빼고 설명 문구를 넣지 않음).
+# 받아쓰기 처리는 v1 과 같다. 평가를 거치기 전에는 기본값이 v1이다.
+ITEM_PROMPT_VERSIONS = ("v1", "v2", "v3")
 
 
 def correction_rule(num, field):
@@ -119,7 +121,7 @@ class ItemCfg:
         self.max_calls = 300              # 회의당 모델 호출 상한 (비용을 추정한 뒤 정한다)
         self.max_lines = 200              # 한 번에 모델에 주는 줄 수 (넘으면 가장 최근 줄)
         self.backchannel_gap_sec = 10     # 맞장구를 앞 줄의 안건에 붙이는 최대 간격 (앞 줄의 끝부터, 음성 시간)
-        self.prompt_version = "v1"        # v1 현행, v2 받아쓰기 맥락 교정 + 숫자 표기 그대로 (ITEM_PROMPT_VERSIONS)
+        self.prompt_version = "v1"        # v1 현행, v2 받아쓰기 맥락 교정 + 숫자 표기 그대로, v3 내용 규칙 고침 (ITEM_PROMPT_VERSIONS)
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError(f"알 수 없는 설정: {k}")
@@ -145,6 +147,7 @@ class AgendaItemExtractor:
     ROOT = None                       # 모델 JSON 의 최상위 키
     SYSTEM_PROMPT = ""
     SYSTEM_PROMPT_V2 = ""             # 하위 클래스가 정한다 (add_correction_rule 로 만든다)
+    SYSTEM_PROMPT_V3 = ""             # 하위 클래스가 정한다 (v1 에서 내용 규칙만 고친 것)
 
     def __init__(self, classifier, cfg, llm=None, id_prefix=None, now=time.time):
         self.c = classifier
@@ -169,7 +172,7 @@ class AgendaItemExtractor:
     def _make_llm(self):
         if self.cfg.provider == "echo":
             return self.echo
-        prompt = self.SYSTEM_PROMPT_V2 if self.cfg.prompt_version == "v2" else self.SYSTEM_PROMPT
+        prompt = {"v2": self.SYSTEM_PROMPT_V2, "v3": self.SYSTEM_PROMPT_V3}.get(self.cfg.prompt_version, self.SYSTEM_PROMPT)
         return lambda user: call_llm(self.cfg.provider, self.cfg.model, prompt, user, task=self.TASK)
 
     # ---------------- 하위 클래스가 정하는 것 ----------------
@@ -406,6 +409,8 @@ class AgendaItemExtractor:
             cerrs, data = self._check(d if isinstance(d, dict) else {}, pool)
             if cerrs:
                 errors.append((n, cerrs))
+                continue
+            if data is None:                                 # 오류는 아니지만 내지 않기로 한 항목 (예: 할 일 v3 의 불분명한 할 일)
                 continue
             ids = sorted({lines[k - 1]["id"] for a, b in spans for k in range(a, b + 1)})
             good.append({"data": data, "evidence": ids, "warns": len(warns)})

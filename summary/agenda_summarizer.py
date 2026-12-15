@@ -60,7 +60,7 @@ AGENDA_ADDENDUM = """
 AGENDA_SYSTEM_PROMPT = SYSTEM_PROMPT.replace("\n\n출력은 JSON만.", AGENDA_ADDENDUM + "\n\n출력은 JSON만.")
 assert AGENDA_SYSTEM_PROMPT != SYSTEM_PROMPT, "시스템 프롬프트에 추가 규칙을 끼워 넣지 못함 (meeting_summary.py 버전 확인)"
 
-# ---- 프롬프트 v2: 맥락 교정 (설계: claude/summary-text-quality-design-v1.md) ----
+# ---- 프롬프트 v2: 맥락 교정 ----
 # v1 = 현행(받아쓰기 오류를 고쳐 쓰지 않는다), v2 = 앞뒤 줄의 맥락으로 고쳐 쓰고 정정 목록(corrections)을 함께 낸다.
 # 평가를 통과하기 전에는 SummarizeCfg 기본값이 v1이다. 공유 원문(SYSTEM_PROMPT)은 바꾸지 않고 안건 요약용 문자열에서만 바꾼다.
 PROMPT_VERSIONS = ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8")

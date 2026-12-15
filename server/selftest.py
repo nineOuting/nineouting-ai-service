@@ -1071,11 +1071,12 @@ def test_summary_config():
     for v in ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"):
         assert summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": v}).prompt_version == v
     assert summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": " v7 "}).prompt_version == "v7"
-    # 의견·할 일 프롬프트 버전: 기본 v1(안 넣거나 비워도), v1·v2 허용, 앞뒤 공백 무시, 그 밖의 값은 시작할 때 설정 오류
+    # 의견·할 일 프롬프트 버전: 기본 v1(안 넣거나 비워도), v1~v3 허용, 앞뒤 공백 무시, 그 밖의 값은 시작할 때 설정 오류
     for fn, key in ((opinion_cfg_from_env, "AGENDA_OPINION_PROMPT"), (todo_cfg_from_env, "AGENDA_TODO_PROMPT")):
         assert fn({}).prompt_version == "v1" and fn({key: ""}).prompt_version == "v1" and fn({key: "  "}).prompt_version == "v1"
         assert fn({key: "v1"}).prompt_version == "v1" and fn({key: "v2"}).prompt_version == "v2" and fn({key: " v2 "}).prompt_version == "v2"
-        for bad in ("v0", "v3", "2", "V2", "latest"):
+        assert fn({key: "v3"}).prompt_version == "v3"
+        for bad in ("v0", "v4", "2", "V2", "latest"):
             try:
                 fn({key: bad})
                 raise SystemExit(f"잘못된 {key} 를 못 잡음: {bad}")

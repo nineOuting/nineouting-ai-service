@@ -410,6 +410,8 @@ class AgendaItemExtractor:
             if cerrs:
                 errors.append((n, cerrs))
                 continue
+            if data is None:                                 # 오류는 아니지만 내지 않기로 한 항목 (예: 할 일 v3 의 불분명한 할 일)
+                continue
             ids = sorted({lines[k - 1]["id"] for a, b in spans for k in range(a, b + 1)})
             good.append({"data": data, "evidence": ids, "warns": len(warns)})
         return good, errors

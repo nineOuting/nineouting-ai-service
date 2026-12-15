@@ -89,7 +89,13 @@ _V3 = replace_once(SYSTEM_PROMPT, "단순한 의견, 질문, 이미 끝난 일�
                    '단순한 의견, 질문, 이미 끝냈거나 해 두었다고 말한 일은 할 일이 아니야. 보고, 전달, 공유, 요청처럼 짧게 말한 예정("이 내용으로 전달드릴게요")도 할 일이야.')
 _V3 = replace_once(_V3, '구체적인 행동이 없는 일반적인 바람이나 의견("잘하면 좋겠다")은 뽑지 마.',
                    '구체적인 행동이 없는 일반적인 바람이나 의견("잘하면 좋겠다")과 일하는 방식, 역할 나누는 원칙, 태도에 대한 말("각자 알아서 챙기자", '
-                   '"서로 잘 도와주자")은 뽑지 마.')
+                   '"서로 잘 도와주자", "열심히 해 보겠다", "모르는 건 물어보겠다")은 뽑지 마. 이 회의 안에서 바로 하자는 진행 제안("이것부터 정하자", '
+                   '"다음 걸로 넘어가자")도 할 일이 아니야.')
+_V3 = replace_once(_V3, '이미 끝냈거나 해 두었다고 말한 일은 할 일이 아니야.',
+                   '이미 끝냈거나 해 두었다고 말한 일("해 놨어요", "올려 놨어요", "표시해 뒀어요")은 할 일이 아니야.')
+_V3 = replace_once(_V3, '"~해야 해요"로 끝내고, unclear가 true이면 "~하면 좋겠다는 말이 있었어요"로 끝내.', '"~해야 해요"로 끝내.')
+_V3 = replace_once(_V3, '7. unclear는 할 일인지 분명하지 않은 발언일 때 true야(예: "누가 좀 알아봐요"). 분명하면 false야.',
+                   '7. 할 일인지 분명하지 않은 발언(예: "누가 좀 알아봐요", "~하면 좋을 것 같다", "~해 줄 수도 있을 것 같다")은 뽑지 마. unclear는 항상 false로 써.')
 _V3 = replace_once(_V3, '그 부분을 근거로 쓰면 task에 "STT 불확실"이라고 밝혀.',
                    '그 부분을 근거로 쓰면 task 맨 끝에 "(STT 불확실)"을 붙여. task에는 할 일만 쓰고 담당자, 기한, 받아쓰기에 대한 설명을 문장 안에 넣지 마.')
 SYSTEM_PROMPT_V3 = _V3
@@ -176,6 +182,7 @@ class AgendaTodos(AgendaItemExtractor):
         self.roster = []              # [{"user_id", "name"}]
         self.scrubbed = 0             # 근거 줄에 없어서 null 로 바꾼 이름·기한 수
         self.not_due = 0              # 방식·빈도·막연한 때라서 null 로 바꾼 기한 수
+        self.dropped_unclear = 0      # 할 일 v3 에서 할 일인지 분명하지 않아 내지 않은 항목 수
 
     def set_roster(self, attendees):
         """참석자 명단을 통째로 바꾼다. userId 가 겹치면 먼저 온 항목만 쓴다."""
@@ -211,6 +218,9 @@ class AgendaTodos(AgendaItemExtractor):
             errs.append("unclear는 true나 false여야 함")
         if errs:
             return errs, None
+        if unclear and self.cfg.prompt_version == "v3":    # v3 는 할 일인지 분명하지 않은 항목을 화면에 내지 않는다 (화면이 unclear 를 구분해 보여 주지 않음)
+            self.dropped_unclear += 1
+            return [], None
         name = (name or "").strip() or None
         due = (due or "").strip() or None
         stream, _mask = build_char_stream(pool)
@@ -623,8 +633,26 @@ def selftest():
     v3 = SYSTEM_PROMPT_V3
     assert v3 != SYSTEM_PROMPT and "corrections" not in v3 and "숫자는 말한 한글 표기를 「」로 그대로 인용해" in v3
     assert v3.split("출력은 JSON만.")[1] == SYSTEM_PROMPT.split("출력은 JSON만.")[1], "출력 형식은 v1 과 같아야 함"
-    assert all(x in v3 for x in ("해 두었다고 말한 일은 할 일이 아니야", "짧게 말한 예정", "역할 나누는 원칙", '맨 끝에 "(STT 불확실)"',
-                                 "받아쓰기에 대한 설명을 문장 안에 넣지 마", "하기로 했어요", "해야 해요"))
+    assert all(x in v3 for x in ('해 두었다고 말한 일("해 놨어요"', "짧게 말한 예정", "역할 나누는 원칙", '맨 끝에 "(STT 불확실)"',
+                                 "받아쓰기에 대한 설명을 문장 안에 넣지 마", "하기로 했어요", "해야 해요", "진행 제안",
+                                 "할 일인지 분명하지 않은 발언", "unclear는 항상 false"))
+    assert "좋겠다는 말이 있었어요" not in v3 and "좋겠다는 말이 있었어요" in SYSTEM_PROMPT, "v3 는 불분명한 할 일 문장 꼴을 쓰지 않는다"
+    # v3: 모델이 불분명(unclear)으로 낸 할 일은 화면에 내지 않는다. 근거에 없는 이름을 지워 불분명이 된 것은 그대로 낸다
+    def two(u):
+        return json.dumps({"todos": [
+            {"task": "결과를 공유해야 해요", "assigneeName": None, "dueText": None, "unclear": False, "evidence": [[1, 1]]},
+            {"task": "먼저 전달하면 좋겠다는 말이 있었어요", "assigneeName": None, "dueText": None, "unclear": True, "evidence": [[2, 2]]},
+            {"task": "점검하기로 했어요", "assigneeName": "없는이름", "dueText": None, "unclear": False, "evidence": [[1, 1]]}]},
+            ensure_ascii=False)
+    for ver, want in (("v3", 2), ("v1", 3)):
+        c, t = fresh(llm=two, prompt_version=ver)
+        feed(c, [ln(1, 0, "배포 결과는 제가 공유할게요"), ln(2, 4000, "배포 일정은 먼저 드릴 수도 있을 것 같아요")], 9000)
+        t.process()
+        got = items(t)
+        assert len(got) == want and t.rejected == 0, (ver, got)
+        assert t.dropped_unclear == (1 if ver == "v3" else 0)
+        if ver == "v3":
+            assert [x["task"] for x in got] == ["결과를 공유해야 해요", "점검하기로 했어요"] and got[1]["unclear"] is True, got
 
     V2LINES = [ln(1, 0, "배포 에스티티 정확도 점검은 제가 할게요"), ln(2, 4000, "배포 결과는 수요일에 공유할게요")]
     TFIX = [{"from": "에스티티", "to": "STT", "line": 1}]

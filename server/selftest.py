@@ -2255,6 +2255,33 @@ def test_decision_points_flow(cap):
     assert fin["status"] == "DECIDED" and fin["decisionPoints"][1]["edited"] is True
 
 
+def test_no_decision_points_flow(cap):
+    """결정할 사항이 0개인 안건: 안건 목록에서 받고, 보드에는 상태·판정 근거 null, decisionPoints 빈 목록으로 낸다.
+    요약은 그대로 만들고, 미결 목록에는 들지 않고, 정리본에는 상태 null 로 담는다. 다른 안건은 그대로 판정한다"""
+    reg, path, send, boards, pub = leftover_meeting(93)
+    mid = 93
+    ag = dict(load("agendas-decision-points-put.json"), meetingId=mid, version=100)
+    ag["agendas"][0] = dict(ag["agendas"][0], decisionPoints=[])
+    assert reg.receive_agendas(path, ag)["result"] == "accepted"
+    assert reg.wait_idle(path) and pub.wait_idle()
+    a = by_agenda(boards()[-1], 101)
+    assert (a["status"], a["statusReason"], a["decisionPoints"]) == (None, None, []), a
+    assert by_agenda(boards()[-1], 102)["status"] == "NOT_STARTED"
+    send([lo_line(1, "배포 일정 이야기 1번"), lo_line(2, "배포 일정 이야기 2번"), lo_line(3, "배포 일정은 목요일로 하기로 확정")])
+    send([lo_line(4, "예산 배분 이야기 4번"), lo_line(5, "예산 배분 이야기 5번")])
+    b = boards()[-1]
+    a = by_agenda(b, 101)
+    assert (a["status"], a["statusReason"], a["decisionPoints"]) == (None, None, []) and a["summary"], "줄이 있어도 상태는 null, 요약은 만든다"
+    assert by_agenda(b, 102)["status"] in ("DISCUSSING", "UNDECIDED"), by_agenda(b, 102)
+    assert reg.receive_end_request(path, {"meetingId": mid, "action": "request", "rev": 1})["applied"] is True
+    assert reg.wait_idle(path) and pub.wait_idle()
+    b = boards()[-1]
+    assert 101 not in [x["agendaId"] for x in b["leftover"]["agendas"]] and 102 in [x["agendaId"] for x in b["leftover"]["agendas"]], b["leftover"]
+    t = next(x for x in b["todaySummary"]["agendas"] if x["agendaId"] == 101)
+    assert (t["status"], t["statusReason"], t["decisionPoints"]) == (None, None, []) and t["summary"] == by_agenda(b, 101)["summary"], t
+    json.dumps(b)
+
+
 def test_decision_points_examples():
     """새 모양의 예시(결정할 사항)가 계약과 맞는다: 어댑터가 받고, 보드의 안건 상태와 문구가 사항 상태에서 정한 규칙과 같고, 사항 번호가
     안건 목록과 같고, 모든 보드 예시에 decisionPoints 가 있다 (문서의 예시가 낡지 않게)"""
@@ -3185,6 +3212,7 @@ def main():
     test_today_summary_example()
     test_no_agenda_flow()
     test_decision_points_flow(cap)
+    test_no_decision_points_flow(cap)
     test_decision_points_examples()
     test_api_end_request()
     test_numeric_meeting_id()

@@ -461,7 +461,7 @@ RAG 명세의 워드 문서 근거 위치(`{type: "section", heading: "2. 예산
 |---|---|---|---|
 | `agendaId` | `int` | 예 | 안건 번호 |
 | `title` | `string` | 예 | 안건 제목. 줄 앞에 붙인다 (7.2) |
-| `decisionPoints` | `{decisionPointId: int \| string, position: int, text: string}[]` | 예 (전환 기간 예외는 `decisionPoint` 줄) | 결정할 사항 목록. 1개 이상. 백엔드 안건 목록의 모양 그대로다 (`agenda-contract.md` 4.2.1). `text`는 미결·결정 확인 필요 줄의 글이 된다 (7.2). 회의 끝 요약의 사항과 `decisionPointId`로 짝을 맞춘다 |
+| `decisionPoints` | `{decisionPointId: int \| string, position: int, text: string}[]` | 예 (전환 기간 예외는 `decisionPoint` 줄) | 결정할 사항 목록. 빈 목록이면 결정할 사항이 없는 안건이고 결정·미결 줄을 만들지 않는다. 백엔드 안건 목록의 모양 그대로다 (`agenda-contract.md` 4.2.1). `text`는 미결·결정 확인 필요 줄의 글이 된다 (7.2). 회의 끝 요약의 사항과 `decisionPointId`로 짝을 맞춘다 |
 | `decisionPoint` | `string \| null` | 아니요 | v0.7까지의 형식 (결정할 사항 하나). **전환 기간**에만 받는다. `decisionPoints`가 없고 이것이 있으면 번호 없는 사항 1개(`decisionPointId: null`)로 본다 (`agenda-contract.md`와 같은 규칙). 둘 다 오면 `decisionPoints`를 쓴다. 둘 다 없으면 사항 문구 없이 받는다 (v0.7에서 `decisionPoint`가 선택이었으므로). 이때 미결·결정 확인 필요 줄은 `decisionText`로 만든다 (7.2) |
 
 백엔드 원안의 `status`는 `summary` 안에 있으므로 보내도 쓰지 않는다.
@@ -485,7 +485,7 @@ RAG 명세의 워드 문서 근거 위치(`{type: "section", heading: "2. 예산
 | 칸 | 타입 | 필수 | 설명 |
 |---|---|---|---|
 | `agendaId` | `int` | 예 | 안건 번호 |
-| `status` | `string` | 예 | `NOT_STARTED`, `DECIDED`, `UNDECIDED`, `DECISION_CHECK` (`agenda-status-contract.md`). 회의 종료 뒤에는 `DISCUSSING`이 나오지 않는다 (받아도 상태 줄을 만들지 않는다) |
+| `status` | `string \| null` | 예 | `NOT_STARTED`, `DECIDED`, `UNDECIDED`, `DECISION_CHECK` (`agenda-status-contract.md`). 회의 종료 뒤에는 `DISCUSSING`이 나오지 않는다 (받아도 상태 줄을 만들지 않는다). 결정할 사항이 없는 안건은 `null` (`agenda-status-contract.md` 2.3) |
 | `statusReason` | `object \| null` | 아니요 | **읽지 않는다.** 요약 쪽 코드가 만든 사항 개수 문장이다 (AI-08 명세 3.2). v0.7까지는 결정 줄의 재료였다 |
 | `decisionPoints` | `DecisionPointResult[]` | 예 | 결정할 사항마다 판정 결과. 결정·미결·결정 확인 필요 줄의 재료 (7.1). 없으면 `400` (v0.7까지의 요약은 결정 줄을 만들 수 없다) |
 | `summary` | `SummaryItem[]` | 예 | 안건 보드 요약 문장. 없으면 빈 목록 |

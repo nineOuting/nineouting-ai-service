@@ -145,9 +145,9 @@ class StatusCfg:
 # --------------------------------------------------------------------------------------
 def agenda_points(a):
     """안건의 결정할 사항 목록 [{"id", "key", "position", "text"}] (position 순).
-    입력 어댑터가 만든 안건에는 points 가 있다. 없으면(옛 모양) decision_point 문자열 하나를 번호 없는 사항 1개로 본다."""
+    입력 어댑터가 만든 안건에는 points 가 있다(빈 목록이면 사항이 없는 안건). 없으면(옛 모양) decision_point 문자열 하나를 번호 없는 사항 1개로 본다."""
     pts = a.get("points")
-    if pts:
+    if pts is not None:
         return [dict(p) for p in sorted(pts, key=lambda p: p["position"])]
     return [{"id": None, "key": "@1", "position": 1, "text": a.get("decision_point", "")}]
 
@@ -478,10 +478,13 @@ class AgendaStatusJudge:
             key = a["key"]
             st = self.ag.setdefault(key, _new_state())
             rows = view["rows"].get(key, [])
+            points = agenda_points(a)
+            if not points:                                   # 결정할 사항이 없는 안건: 판정하지 않는다. 나중에 사항이 생기면 모든 줄을 새 줄로 보고 바로 판정한다
+                st.update(pts={}, reflected={}, wait_since=None, dirty=False, sig=())
+                continue
             if not rows:                                     # 줄이 없다: 판정을 비운다 (모델 없이 아직 안 다룸)
                 st.update(pts={}, reflected={}, wait_since=None, dirty=False, sig=None)
                 continue
-            points = agenda_points(a)
             psig = tuple((p["key"], p["text"]) for p in points)
             if st["sig"] is not None and st["sig"] != psig:
                 st["dirty"] = True                           # 결정할 사항의 문구나 구성이 바뀜: 기다리지 않는다
@@ -683,6 +686,9 @@ class AgendaStatusJudge:
                 rows = view["rows"].get(key, [])
                 outs, stats, evs = [], [], []
                 pts_a = agenda_points(a)
+                if not pts_a:                                # 결정할 사항이 없는 안건: 상태를 정하지 않는다 (미결 목록에도 들지 않는다)
+                    out[key] = {"status": None, "reason": None, "points": []}
+                    continue
                 for p in pts_a:
                     po, s, ev = self._point_out(key, p, st, bool(rows))
                     outs.append(po)
@@ -1574,6 +1580,27 @@ def selftest():
     assert shown(j) == (DECIDED, "담당은 백엔드로 정함", [3], False), shown(j)
     feed(c, [], 9000, edits=[{"id": 3, "rev": 1, "text": "배포 담당은 아직 몰라요", "text_marked": "배포 담당은 아직 몰라요"}])
     assert shown(j) == (DECIDED, "담당은 백엔드로 정함", [3], True), shown(j)
+
+    # 23) 결정할 사항이 없는 안건: 판정하지 않고(모델 없음) 상태는 null, 사항은 빈 목록. 회의 중 사항이 생기면 바로 판정한다
+    P0 = dict(agp("p0", "배포 일정", [], 1), decision_point="없음")
+    seen = []
+    c, j = fresh(agendas=(P0, A2), llm=lambda u: seen.append(u) or ANS3())
+    feed(c, L4, 7000)
+    assert j.process() == 0 and j.process(final=True) == 0 and seen == [], "사항이 없으면 모델을 부르지 않는다"
+    assert stat(j, "p0") == {"status": None, "reason": None, "points": []}
+    assert j.board_status(preview_final=True)["p0"]["status"] is None, "종료 확정을 가정해도 상태가 없다 (미결 목록에 들지 않는다)"
+    assert stat(j, "a2")["status"] == NOT_STARTED, "다른 안건은 그대로"
+    c, j = fresh(agendas=(P0, A2), llm=lambda u: seen.append(u) or ANS3())
+    feed(c, L4, 7000)
+    j.process()
+    c.set_agendas(2, [P1 | {"key": "p0", "id": "p0"}, A2])
+    assert j.process() == 1 and len(seen) == 1, "사항이 생기면 기다리지 않고 판정한다"
+    s0 = stat(j, "p0")
+    assert s0["status"] in (DISCUSSING, UNDECIDED) and [p["status"] for p in s0["points"]] == [DECIDED, DECISION_CHECK, UNDECIDED], s0
+    c.set_agendas(3, [P0, A2])
+    j.process()
+    assert stat(j, "p0") == {"status": None, "reason": None, "points": []}, "사항을 모두 지우면 다시 상태가 없다"
+    assert not any(k[0] == "p0" for k in list(j.pins) + list(j.edits)), "지운 사항의 사용자 기록도 남지 않는다"
 
     # 18) 로그에는 전사, 안건 제목, 판정 이유가 남지 않는다
     logging.getLogger("ai-service").removeHandler(h)

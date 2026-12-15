@@ -89,6 +89,15 @@ AI가 사항의 상태를 어떻게 정해야 하는지의 기준이다 (AI 담�
 - 일부 사항은 결정이고 일부가 확인 필요이면 3번, 거기에 미결이 섞이면 4번이다. 이 방식은 AI 제안이다 (12장).
 - 모델이 정하기 어려운 것은 "사항마다 결정이 났는가" 하나이고, 안건 상태는 그 결과와 현재 안건 정보로 정할 수 있어서 규칙으로 둔다.
 
+### 2.3 결정할 사항이 없는 안건
+
+안건 목록에서 `decisionPoints: []`로 온 안건(`agenda-contract.md` 4.2.2)은 상태를 정하지 않는다.
+
+- 판정하지 않는다 (모델 호출 없음). 2.2의 규칙도 쓰지 않는다.
+- 보드에는 `status: null`, `statusReason: null`, `decisionPoints: []`로 낸다. 연결된 줄이 있어도, 현재 안건이어도, 회의가 끝나도 같다.
+- 미결 안건 목록(AI-07)에 들지 않는다. 정리본(AI-08)에는 같은 값으로 들어간다.
+- 회의 중 사항이 생기면 기다리지 않고 바로 판정한다. 사항을 모두 지우면 다시 `null`이다.
+
 ## 3. 보드에 담기는 모양
 
 기존 보드(`agenda-summary-contract.md` 4장)의 안건마다 `decisionPoints`가 늘어난다. `status`와 `statusReason`은 2.2의 규칙으로 채운다.
@@ -339,7 +348,8 @@ ai-service는 회의 상태를 메모리에만 둔다. 재시작하면 판정 �
 | 안건 목록의 결정할 사항 `decisionPoints[{decisionPointId, position, text}]` | cn 팀 요청 (확정 모양). 계약은 `agenda-contract.md` 4.2 |
 | 보드 안건마다 `decisionPoints[{decisionPointId, status, decisionText, evidenceSeqs, edited, needsCheck}]`, `status` 네 값 | cn 팀 요청 (확정 모양) |
 | `decision-edits` 주소와 본문 | cn 팀 요청 (확정 모양). `evidenceSeqs`가 빈 배열이어도 되는지는 cn 팀 확인 필요 |
-| 결정할 사항 번호는 문구를 고쳐도 유지되고, 사항이 0개인 안건은 없다 | cn 팀 답 |
+| 결정할 사항 번호는 문구를 고쳐도 유지된다 | cn 팀 답 |
+| 사항이 0개인 안건은 판정하지 않고 `status`·`statusReason`을 `null`, `decisionPoints`를 빈 배열로 낸다 (2.3) | AI 제안, cn 팀 확인 필요 (화면에서 상태 `null` 표시) |
 | 사람이 고친 결정 내용은 고정한다 | cn 팀 요청 |
 | 사항 `status`의 `evidenceSeqs`를 빈 배열로 보낸다 (근거 발언 0개 = "근거가 부족해요") | 기획팀 답. cn 팀 확인 필요 (빈 배열 허용) |
 | 일부 사항만 결정이면 안건은 미결 | 기획팀 답 |

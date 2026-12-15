@@ -169,7 +169,7 @@
 | 칸 | 타입 | 뜻 |
 |---|---|---|
 | `agendaId` | 보드와 같음 | 안건 번호. 받은 타입 그대로다 |
-| `status` | 문자열 | `NOT_STARTED`, `UNDECIDED`, `DECIDED`, `DECISION_CHECK` 중 하나. **종료를 확정한다고 가정한 값**이다 |
+| `status` | 문자열 또는 null | `NOT_STARTED`, `UNDECIDED`, `DECIDED`, `DECISION_CHECK` 중 하나. **종료를 확정한다고 가정한 값**이다. 결정할 사항이 없는 안건은 `null`이고 `statusReason`도 `null`, `decisionPoints`는 빈 배열이다 (`agenda-status-contract.md` 2.3) |
 | `statusReason` | 객체 또는 null | `{text, evidenceSeqs}`. `NOT_STARTED`면 `null`. 아래 3.2 |
 | `summary[]` | 배열 | 같은 시점 보드의 요약 문장(AI-03) 사본. `id`, `text`, `evidenceSeqs`, `edited`, `needsCheck` |
 | `opinions[]` | 배열 | 같은 시점 보드의 의견(AI-05) 사본. `id`, `kind`, `text`, `evidenceSeqs`, `edited`, `needsCheck` |

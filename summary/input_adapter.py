@@ -111,13 +111,14 @@ def adapt_event(msg):
 
 def _decision_points(a, where):
     """안건의 결정할 사항 (agenda-contract.md 4.2.1). 반환: (사항 목록 또는 None, 프롬프트에 쓸 한 줄 문자열).
-    decisionPoints 가 있으면 1개 이상이어야 하고, 사항마다 번호(decisionPointId, 안건 안에서 겹치지 않음), position, text 가 있어야 한다.
+    decisionPoints 는 배열이고(빈 배열이면 결정할 사항이 없는 안건), 사항마다 번호(decisionPointId, 안건 안에서 겹치지 않음), position, text 가 있어야 한다.
+    사항이 없으면 프롬프트에 쓸 문자열은 "없음"이다 (전체 묶음과 같은 표기).
     없으면 전환 기간의 옛 모양이다: decisionPoint 문자열 하나를 받고 사항 목록은 None (번호 없는 사항 1개로 본다)."""
     raw = a.get("decisionPoints")
     if raw is None:
         return None, _need(a, "decisionPoint", str, where)
-    if not isinstance(raw, list) or not raw:
-        raise AdapterError(f"{where}: 'decisionPoints' 는 1개 이상의 배열이어야 함")
+    if not isinstance(raw, list):
+        raise AdapterError(f"{where}: 'decisionPoints' 는 배열이어야 함")
     pts, seen = [], set()
     for p in raw:
         if not isinstance(p, dict):
@@ -135,7 +136,7 @@ def _decision_points(a, where):
             raise AdapterError(f"{pw}: text가 비어 있음")
         pts.append({"id": pid, "key": pk, "position": _need(p, "position", int, pw), "text": text.strip()})
     pts.sort(key=lambda p: p["position"])
-    return pts, " / ".join(p["text"] for p in pts)
+    return pts, " / ".join(p["text"] for p in pts) or "없음"
 
 
 def adapt_agendas(msg):
@@ -644,7 +645,9 @@ def selftest():
     with_dp = lambda dps: dict(dbase, agendas=[dict(dag, decisionPoints=dps)])
     r = adapt_agendas(with_dp([{"decisionPointId": 2, "position": 2, "text": " 둘째 "}, {"decisionPointId": 1, "position": 1, "text": "첫째"}]))
     assert r["agendas"][0]["decision_point"] == "첫째 / 둘째" and r["agendas"][0]["points"][1]["text"] == "둘째", "position 순으로 합치고 앞뒤 공백을 뗀다"
-    for bad in ([], "x", [1], [{"decisionPointId": 1, "position": 1}], [{"position": 1, "text": "t"}], [{"decisionPointId": 1, "position": 1, "text": " "}],
+    r = adapt_agendas(with_dp([]))["agendas"][0]
+    assert r["points"] == [] and r["decision_point"] == "없음", "결정할 사항이 없는 안건 (빈 배열)"
+    for bad in ("x", {}, None, [1], [{"decisionPointId": 1, "position": 1}], [{"position": 1, "text": "t"}], [{"decisionPointId": 1, "position": 1, "text": " "}],
                 [{"decisionPointId": " ", "position": 1, "text": "t"}], [{"decisionPointId": 1, "position": "1", "text": "t"}],
                 [{"decisionPointId": 1, "position": 1, "text": "a"}, {"decisionPointId": "1", "position": 2, "text": "b"}]):
         try:

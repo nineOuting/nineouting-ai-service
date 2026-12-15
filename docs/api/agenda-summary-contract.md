@@ -60,7 +60,7 @@ AI-08은 새로 요약하지 않고 이 요약을 모아 배치한다. 그래서
 | 필드 | 타입 | 설명 |
 |---|---|---|
 | `agendaId` | 안건 번호 | 안건 목록의 값 |
-| `status` | 문자열 | 안건 상태 판정(AI-04). 값과 `statusReason`은 `agenda-status-contract.md` |
+| `status` | 문자열 또는 null | 안건 상태 판정(AI-04). 값과 `statusReason`은 `agenda-status-contract.md`. 결정할 사항이 없는 안건은 `null` (`agenda-status-contract.md` 2.3) |
 | `summary` | 배열 | 그 안건의 요약 문장 전체. 항목은 4.3. 비어 있으면 보여 줄 요약이 없다는 뜻이다 |
 | `decisionPoints` | 배열 | 결정할 사항마다 상태, 결정 내용, 근거(AI-04). 안건 목록의 모든 사항이 들어 있다. 항목은 `agenda-status-contract.md` 3.1. 안건의 `status`는 이 값에서 정한다 |
 | `opinions` | 배열 | 의견·근거(AI-05) 구현 전까지 빈 배열 |

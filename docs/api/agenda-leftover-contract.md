@@ -67,7 +67,7 @@
 | `agendas: []` | 남은 안건이 없다. `null`과 다르다. 바로 오늘 회의 요약으로 가면 된다 |
 | `requestRev` | 마지막으로 반영한 종료 버튼 요청(`request`)의 `rev`. 요청 없이 `end`만 온 경우 `null` |
 | `final` | 회의가 끝났다(`end`를 받았다). 이때의 목록이 마지막 값이다 |
-| `agendas[]` | 다음 회의로 넘길 후보. 보드의 `agendas[]`와 같은 순서다 |
+| `agendas[]` | 다음 회의로 넘길 후보. 보드의 `agendas[]`와 같은 순서다. 결정할 사항이 없는 안건(상태 `null`)은 넣지 않는다 |
 | `agendas[].status` | 아래 3.1의 상태 규칙을 따른 값 |
 | `agendas[].statusReason` | 보드의 `statusReason`과 같은 모양(`{text, evidenceSeqs}`). `NOT_STARTED`는 `null` |
 | `agendas[].summary` | 지금까지의 논의 요약. 같은 시점 보드의 요약 문장(AI-03)을 **복사한 것**이다 |

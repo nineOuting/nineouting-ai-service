@@ -151,10 +151,11 @@ def selftest():
               "k2": {"status": "UNDECIDED", "reason": why("미결", 9)},
               "k3": {"status": "NOT_STARTED", "reason": None},
               "k4": {"status": "DECISION_CHECK", "reason": why("확인", 12, 13)},
-              "k5": {"status": "DISCUSSING", "reason": why("논의 중", 20)}}      # 미리보기에서는 오지 않지만 오면 거른다
+              "k5": {"status": "DISCUSSING", "reason": why("논의 중", 20)},     # 미리보기에서는 오지 않지만 오면 거른다
+              "k7": {"status": None, "reason": None}}                          # 결정할 사항이 없는 안건: 상태가 null -> 거른다
     ents = [("k1", ent(101, ["a"])), ("k2", ent(102, ["b", "c"], [{"decisionPointId": 9, "status": "UNDECIDED", "decisionText": "점검 항목은 정해지지 않음",
                                                   "evidenceSeqs": [4], "edited": False, "needsCheck": False}])), ("k3", ent(103)), ("k4", ent(104, ["d"])), ("k5", ent(105, ["e"])),
-            ("k6", ent(106, ["f"]))]                                              # k6 은 상태가 없다 -> 거른다
+            ("k6", ent(106, ["f"])), ("k7", ent(107, ["g"]))]                     # k6 은 상태가 없다 -> 거른다
     out = build_leftover({"requestRev": 4, "final": False, "status_info": status}, ents)
     assert out["requestRev"] == 4 and out["final"] is False
     assert [x["agendaId"] for x in out["agendas"]] == [102, 103, 104], out

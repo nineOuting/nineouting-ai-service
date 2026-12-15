@@ -41,6 +41,13 @@ def test_결정은_decisionText_그대로이고_근거와_표시는_그_사항�
     assert (m.edited, m.needs_check) == (False, False)
 
 
+def test_결정할_사항이_없는_안건은_사항_줄_없이_나머지_줄을_만든다(request_body):
+    request_body["agendas"][0]["decisionPoints"] = []
+    agenda(request_body).update(status=None, statusReason=None, decisionPoints=[])
+    ms = [m for m in materials_of(request_body) if m.agenda_id == 101]
+    assert [m.kind for m in ms] == ["summary", "opinion", "todo"]
+
+
 def test_안건의_statusReason과_status는_보지_않는다(request_body):
     agenda(request_body)["statusReason"] = {"text": "결정할 사항 1개가 모두 결정됨", "evidenceSeqs": [1]}
     agenda(request_body)["status"] = "UNDECIDED"

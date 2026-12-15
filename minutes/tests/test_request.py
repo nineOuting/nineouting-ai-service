@@ -50,6 +50,15 @@ def test_안건의_statusReason과_모르는_사항_상태는_보지_않는다()
     validate_request(body)
 
 
+def test_결정할_사항이_없는_안건은_빈_목록과_상태_null로_받는다():
+    body = load_request()
+    body["agendas"][0]["decisionPoints"] = []
+    agenda(body)["decisionPoints"] = []
+    agenda(body)["status"] = None
+    agenda(body)["statusReason"] = None
+    validate_request(body)
+
+
 def test_결정할_사항_전환_기간_모양도_받는다():
     """decisionPoints 대신 decisionPoint 글 하나, 둘 다 없음, 요약 쪽 사항 번호 null (명세 5.1·5.2)"""
     body = load_request()
@@ -89,8 +98,7 @@ def test_빠진_목록과_표시는_너그럽게_본다():
     (lambda b: agenda(b).update(agendaId=999), "summary.agendas[0].agendaId가 agendas에 없음"),
     (lambda b: agenda(b, 1).update(agendaId=101), "summary.agendas[1].agendaId가 앞의 안건과 겹침"),
     (lambda b: agenda(b).update(status="DONE"), "summary.agendas[0].status는"),
-    (lambda b: b["agendas"][0].update(decisionPoints=[]), "agendas[0].decisionPoints는 1개 이상의 목록"),
-    (lambda b: b["agendas"][0].update(decisionPoints="배포 날짜"), "agendas[0].decisionPoints는 1개 이상의 목록"),
+    (lambda b: b["agendas"][0].update(decisionPoints="배포 날짜"), "agendas[0].decisionPoints는 목록이어야"),
     (lambda b: b["agendas"][0]["decisionPoints"][0].update(decisionPointId=True),
      "agendas[0].decisionPoints[0].decisionPointId는 양의 정수나 문자열"),
     (lambda b: b["agendas"][0]["decisionPoints"][0].update(decisionPointId=None),

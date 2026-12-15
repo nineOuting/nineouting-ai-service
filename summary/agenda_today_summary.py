@@ -133,6 +133,11 @@ def selftest():
                               [("k1", ent(101, ["a"], [], [todo("t1", "x")]))])
     assert fin == {"requestRev": None, "final": True, "agendas": [
         {"agendaId": 101, "status": "UNDECIDED", "statusReason": why("끝", 7), "decisionPoints": [], "summary": summ(101, ["a"]), "opinions": [], "todos": [todo("t1", "x")]}], "unassigned": None}, fin
+    no_pts = build_today_summary({"requestRev": None, "final": True, "status_info": {"k8": {"status": None, "reason": None}}},
+                                 [("k8", ent(108, ["h"], ["o8"], [todo("t8", "회고 정리")]))])
+    assert no_pts["agendas"] == [{"agendaId": 108, "status": None, "statusReason": None, "decisionPoints": [], "summary": summ(108, ["h"]),
+                                  "opinions": op(108, ["o8"]), "todos": [todo("t8", "회고 정리")]}], "결정할 사항이 없는 안건: 상태 null 로 요약·의견·할 일을 담는다"
+    assert counts(no_pts) == {"agendas": 1, "decided": 0, "todos": 1}
     empty = build_today_summary({"requestRev": 1, "final": False, "status_info": {}}, [])
     assert empty == {"requestRev": 1, "final": False, "agendas": [], "unassigned": None}
     assert counts(out) == {"agendas": 5, "decided": 2, "todos": 4} and counts(None) == {"agendas": 0, "decided": 0, "todos": 0}

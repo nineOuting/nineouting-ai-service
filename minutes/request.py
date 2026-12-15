@@ -3,11 +3,12 @@
 오류 글에는 칸 위치만 쓰고 값은 쓰지 않는다 (응답·로그에 회의 내용이 새지 않게).
 엄격하게: 번호·타입, 양식 필드(1~20개, 이름 1~100자·중복 없음, 종류, AI 채움 설정, 글 20,000자, 설명 2,000자, 표 열 개수 1~10,
           AI 가 채우는 표의 열 이름 columnNames: columns 와 같은 개수·30자·| 와 줄바꿈 없음·겹치지 않음), 요약의 안건이 agendas 에 있는지,
-          항목 id 중복, 근거 줄 번호, 결정할 사항(안건 목록 1개 이상·번호 중복 없음, 요약의 사항별 결과는 필수),
+          항목 id 중복, 근거 줄 번호, 결정할 사항(안건 목록은 목록이어야 하고 번호 중복 없음, 요약의 사항별 결과는 필수),
           이전 줄(previousLines, 600개·글 2,000자 이하)의 칸 타입과 draftEdited
 너그럽게: 모르는 의견 kind(그대로 "의견"으로 보임), 빠진 edited·needsCheck(false), 빠진 summary·opinions·todos(빈 목록),
           모르는 사항 상태(줄을 만들지 않음), 안건의 statusReason(읽지 않음. 명세 v0.8),
-          전환 기간의 agendas[].decisionPoint(글 하나 → 번호 없는 사항 1개), 결정할 사항이 없는 안건 (v0.7 에서 선택이었으므로),
+          전환 기간의 agendas[].decisionPoint(글 하나 → 번호 없는 사항 1개), 결정할 사항이 없는 안건 (v0.7 에서 선택이었으므로. 빈 목록도 된다),
+          결정할 사항이 없는 안건의 요약 status null (상태를 정하지 않는다),
           보드 본문의 다른 칸(version, offTopic, leftover 등)과 transcripts 등 쓰지 않는 칸,
           이전 줄의 출처가 요약에 없거나 서로 겹치는 것 (명세 8.3: 거절하지 않고 처리 단계에서 다룬다)
 """
@@ -159,9 +160,9 @@ def _agendas(agendas) -> set:
 
 
 def _agenda_points(points, where, seen):
-    """안건 목록의 결정할 사항 (명세 5.1). 1개 이상, 번호는 회의 안에서 겹치지 않는다."""
-    if not isinstance(points, list) or not points:
-        raise InvalidInput(f"{where}는 1개 이상의 목록이어야 함")
+    """안건 목록의 결정할 사항 (명세 5.1). 빈 목록이면 결정할 사항이 없는 안건. 번호는 회의 안에서 겹치지 않는다."""
+    if not isinstance(points, list):
+        raise InvalidInput(f"{where}는 목록이어야 함")
     for j, p in enumerate(points):
         at = f"{where}[{j}]"
         if not isinstance(p, dict):
@@ -189,8 +190,8 @@ def _summary(summary, agenda_ids):
         if a["agendaId"] in seen_agendas:
             raise InvalidInput(f"{where}.agendaId가 앞의 안건과 겹침")
         seen_agendas.add(a["agendaId"])
-        if a.get("status") not in STATUSES:
-            raise InvalidInput(f"{where}.status는 {', '.join(STATUSES)} 중 하나여야 함")
+        if a.get("status") is not None and a.get("status") not in STATUSES:        # null: 결정할 사항이 없는 안건 (상태를 정하지 않음)
+            raise InvalidInput(f"{where}.status는 {', '.join(STATUSES)} 중 하나이거나 null이어야 함")
         _result_points(a.get("decisionPoints"), f"{where}.decisionPoints", point_ids)
         _items(a, where, item_ids)
     unassigned = summary.get("unassigned")               # 안건에 속하지 않은 내용 (명세 5.2). 없거나 null 이면 안건별 내용만

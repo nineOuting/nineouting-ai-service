@@ -1056,6 +1056,15 @@ def test_summary_config():
             raise SystemExit(f"잘못된 구간 설정을 못 잡음: {bad}")
         except ConfigError:
             pass
+    # 구간마다 문장 수: 기본 1, 0 이하나 정수가 아니면 설정 오류
+    assert d.unassigned_segment_sentences == 1
+    assert summarize_cfg_from_env({"AGENDA_UNASSIGNED_SEGMENT_SENTENCES": " 2 "}).unassigned_segment_sentences == 2
+    for bad in ("x", "0", "-1", "1.5"):
+        try:
+            summarize_cfg_from_env({"AGENDA_UNASSIGNED_SEGMENT_SENTENCES": bad})
+            raise SystemExit(f"잘못된 구간 문장 수 설정을 못 잡음: {bad}")
+        except ConfigError:
+            pass
     # 프롬프트 버전: 기본 v1(안 넣거나 비워도), v1~v8 허용, 앞뒤 공백 무시, 그 밖의 값은 시작할 때 설정 오류
     assert d.prompt_version == "v1" and summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": ""}).prompt_version == "v1"
     assert summarize_cfg_from_env({"AGENDA_SUMMARY_PROMPT": "  "}).prompt_version == "v1"

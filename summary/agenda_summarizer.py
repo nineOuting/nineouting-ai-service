@@ -261,7 +261,8 @@ class SummarizeCfg:
         self.max_calls = 300          # 회의당 모델 호출 상한 (비용을 추정한 뒤 정한다)
         self.max_lines = 200          # 한 번에 모델에 주는 줄 수 (넘으면 가장 최근 줄)
         self.prompt_version = "v1"     # v1: 현행(받아쓰기 오류를 고쳐 쓰지 않음), v2: 맥락 교정 + 정정 목록. 평가를 통과하기 전에는 v1
-        self.unassigned_segment_sec = 300   # 전체 묶음 요약을 나누는 회의 시간 구간(음성 시간 초). 구간마다 max_sentences 를 쓴다. 0 이면 나누지 않는다
+        self.unassigned_segment_sec = 300   # 전체 묶음 요약을 나누는 회의 시간 구간(음성 시간 초). 0 이면 나누지 않고 max_sentences 를 쓴다
+        self.unassigned_segment_sentences = 1   # 전체 묶음 구간마다 문장 수. 구간이 쌓여 문장이 나열되지 않게 안건(max_sentences)보다 적게 둔다
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError(f"알 수 없는 설정: {k}")
@@ -347,6 +348,10 @@ class AgendaSummarizer:
         view["keys"] = (view["keys"] - {UNASSIGNED}) | {a["key"] for a in segs}
         view["eff"] = {i: (_seg_key(int(by_id[i]["start_ms"] // seg_ms)) if k == UNASSIGNED else k) for i, k in view["eff"].items()}
         return view
+
+    def _cap(self, key):
+        """이 안건(또는 전체 묶음 구간)의 문장 수 상한. 나눈 구간은 unassigned_segment_sentences, 그 밖은 max_sentences."""
+        return self.cfg.unassigned_segment_sentences if _is_bundle(key) and key != UNASSIGNED else self.cfg.max_sentences
 
     def _bundle_key(self, item_id, evidence, view):
         """agendaId 가 null 인 고침을 둘 구간. 이미 있는 문장이면 그 구간, 아니면 근거 줄 중 가장 이른 줄의 구간(줄이 아직 없으면 첫 구간)."""
@@ -482,7 +487,7 @@ class AgendaSummarizer:
             if not lines:                                    # 요약할 줄이 없다: 모델 없이 AI 문장만 비운다
                 st["items"], st["reflected"], st["dirty"], st["wait_since"] = locked, {}, False, None
                 continue
-            lo, hi = window_range(min(len(lines), cfg.max_lines), cfg.max_sentences)
+            lo, hi = window_range(min(len(lines), cfg.max_lines), self._cap(key))
             need_hi = hi - len(locked)
             if need_hi <= 0:                                 # 고친 문장이 자리를 다 차지했다
                 st["items"], st["reflected"], st["dirty"], st["wait_since"] = locked, cur, False, None
@@ -594,7 +599,7 @@ class AgendaSummarizer:
             if len(keep) > len(new_items):
                 new_items = keep
                 log.info("탈락으로 줄어 이전 문장 유지 meeting=%s kept=%s", self.c.meeting_id, len(keep))
-        st["items"] = locked + new_items[: max(0, self.cfg.max_sentences - len(locked))]
+        st["items"] = locked + new_items[: max(0, self._cap(job["key"]) - len(locked))]
         st["reflected"], st["wait_since"] = job["reflected"], None
         log.info("안건 요약 meeting=%s sentences=%s rejected=%s calls=%s", self.c.meeting_id, len(st["items"]), rejected, self.calls)
 
@@ -1308,7 +1313,7 @@ def selftest():
     # 17-6) 안건 없이 시작한 회의 (no-agenda-contract.md): 전체 묶음을 안건 하나처럼 요약해 unassigned 칸으로 낸다
     seen = []
     spy = lambda u: (seen.append(u), echo_llm(u))[1]
-    c, s = fresh(agendas=(), llm=spy)
+    c, s = fresh(agendas=(), llm=spy, sum_kw={"unassigned_segment_sentences": 3})   # 고친 문장과 AI 문장이 한 구간에 같이 있는 경우를 보려고 3
     feed(c, [ln(1, 0, "배포는 목요일로 하죠"), ln(2, 4000, "점심은 김밥으로 해요"), ln(3, 8000, "비용 한도는 얼마로 할까요"),
              ln(4, 12000, "주말에 등산을 가기로 했어요"), ln(5, 16000, "회의실 예약은 제가 할게요"), ln(6, 20000, "다음 주 휴가 계획을 공유해요")], 21000)
     assert s.process() == 0 and s.take_board() is None, "첫 목록 전에는 요약도 보드도 없다"
@@ -1372,6 +1377,7 @@ def selftest():
     b = s.take_board()
     rows = b["unassigned"]["summary"]
     assert [x["evidenceSeqs"] for x in rows] == [[1, 2], [3, 4], [5, 6]], rows
+    assert all("항목은 1~1개" in u for u in seen[-3:]), "구간마다 문장은 1개 (unassigned_segment_sentences 기본 1)"
     assert s.info()["agendas"] == 1, "구간들은 묶음 하나로 센다"
     feed(c, [ln(7, 390000, "행사 장소는 강당이래요"), ln(8, 400000, "행사 시간은 오후래요")], 401000)
     n = len(seen)
@@ -1398,6 +1404,16 @@ def selftest():
     feed(c, seg_lines, 381000)
     assert s.process() == 1 and "구간" not in seen[0] and "[6] " in seen[0]
     assert set(s.ag) == {UNASSIGNED}
+    # 줄이 많아도 구간 하나는 1문장, 나누지 않으면 안건과 같은 상한(max_sentences 3)을 쓴다 (SCRUM-507)
+    many = [ln(k, k * 10000, f"발언 {k}번째 내용이에요") for k in range(1, 13)]
+    for sec, want in ((300, "항목은 1~1개"), (0, "항목은 2~3개")):
+        seen.clear()
+        c, s = fresh(agendas=(), llm=spy, sum_kw={"unassigned_segment_sec": sec})
+        c.set_agendas(1, [])
+        feed(c, many, 121000)
+        assert s.process() == 1 and want in seen[0], (sec, want)
+        n_rows = len(s.take_board()["unassigned"]["summary"])
+        assert (n_rows == 1) if sec else (n_rows >= 2), (sec, n_rows)
 
     # 18) 로그에는 전사, 안건 제목, 요약 문장이 남지 않는다
     logging.getLogger("ai-service").removeHandler(h)

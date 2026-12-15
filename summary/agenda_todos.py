@@ -83,6 +83,18 @@ SYSTEM_PROMPT_V2 = add_correction_rule(
     '"evidence": [[첫 번호, 끝 번호]], "corrections": [{"from": "받아쓴 말", "to": "고친 말", "line": 줄번호}]}]}')
 
 
+# v3: v1 에서 내용 규칙만 고친다 (받아쓰기 처리는 v1 그대로). 일하는 방식·태도에 대한 말을 할 일로 뽑지 않고, 이미 해 둔 일을 빼고,
+# 보고·전달 같은 짧은 예정은 뽑고, task 문장에 담당자·기한·받아쓰기에 대한 설명을 섞지 않는다.
+_V3 = replace_once(SYSTEM_PROMPT, "단순한 의견, 질문, 이미 끝난 일의 보고는 할 일이 아니야.",
+                   '단순한 의견, 질문, 이미 끝냈거나 해 두었다고 말한 일은 할 일이 아니야. 보고, 전달, 공유, 요청처럼 짧게 말한 예정("이 내용으로 전달드릴게요")도 할 일이야.')
+_V3 = replace_once(_V3, '구체적인 행동이 없는 일반적인 바람이나 의견("잘하면 좋겠다")은 뽑지 마.',
+                   '구체적인 행동이 없는 일반적인 바람이나 의견("잘하면 좋겠다")과 일하는 방식, 역할 나누는 원칙, 태도에 대한 말("각자 알아서 챙기자", '
+                   '"서로 잘 도와주자")은 뽑지 마.')
+_V3 = replace_once(_V3, '그 부분을 근거로 쓰면 task에 "STT 불확실"이라고 밝혀.',
+                   '그 부분을 근거로 쓰면 task 맨 끝에 "(STT 불확실)"을 붙여. task에는 할 일만 쓰고 담당자, 기한, 받아쓰기에 대한 설명을 문장 안에 넣지 마.')
+SYSTEM_PROMPT_V3 = _V3
+
+
 class TodoCfg(ItemCfg):
     """할 일 추출 설정. 값은 모두 제안이며 평가 뒤에 다시 정한다."""
     MIN_NEW_LINES = 4                 # 평가(회의 A·B)를 이 값으로 했다
@@ -156,6 +168,7 @@ class AgendaTodos(AgendaItemExtractor):
     ROOT = "todos"
     SYSTEM_PROMPT = SYSTEM_PROMPT
     SYSTEM_PROMPT_V2 = SYSTEM_PROMPT_V2
+    SYSTEM_PROMPT_V3 = SYSTEM_PROMPT_V3
     echo = staticmethod(echo_llm)
 
     def __init__(self, classifier, cfg, llm=None, id_prefix=None, now=time.time):
@@ -586,7 +599,7 @@ def selftest():
     import agenda_items as _ai
     assert TodoCfg().prompt_version == "v1" and TodoCfg(prompt_version="v2").prompt_version == "v2"
     try:
-        TodoCfg(prompt_version="v3")
+        TodoCfg(prompt_version="v4")
         assert False, "잘못된 프롬프트 버전을 못 잡음"
     except ValueError:
         pass
@@ -602,9 +615,16 @@ def selftest():
         c, _x = fresh()
         AgendaTodos(c, TodoCfg(provider="openai", model="m", prompt_version="v2")).llm("x")
         AgendaTodos(c, TodoCfg(provider="openai", model="m")).llm("x")
+        AgendaTodos(c, TodoCfg(provider="openai", model="m", prompt_version="v3")).llm("x")
     finally:
         _ai.call_llm = _orig_call
-    assert sent == [SYSTEM_PROMPT_V2, SYSTEM_PROMPT], "버전에 맞는 프롬프트를 모델에 보내야 함"
+    assert sent == [SYSTEM_PROMPT_V2, SYSTEM_PROMPT, SYSTEM_PROMPT_V3], "버전에 맞는 프롬프트를 모델에 보내야 함"
+    # v3: v1 에서 내용 규칙만 고친다. 숫자 인용 규칙과 출력 형식은 v1 그대로
+    v3 = SYSTEM_PROMPT_V3
+    assert v3 != SYSTEM_PROMPT and "corrections" not in v3 and "숫자는 말한 한글 표기를 「」로 그대로 인용해" in v3
+    assert v3.split("출력은 JSON만.")[1] == SYSTEM_PROMPT.split("출력은 JSON만.")[1], "출력 형식은 v1 과 같아야 함"
+    assert all(x in v3 for x in ("해 두었다고 말한 일은 할 일이 아니야", "짧게 말한 예정", "역할 나누는 원칙", '맨 끝에 "(STT 불확실)"',
+                                 "받아쓰기에 대한 설명을 문장 안에 넣지 마", "하기로 했어요", "해야 해요"))
 
     V2LINES = [ln(1, 0, "배포 에스티티 정확도 점검은 제가 할게요"), ln(2, 4000, "배포 결과는 수요일에 공유할게요")]
     TFIX = [{"from": "에스티티", "to": "STT", "line": 1}]

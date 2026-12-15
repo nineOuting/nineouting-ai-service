@@ -90,11 +90,12 @@ def load_truth(path, use_draft):
     return d["agendas"], bool(d.get("confirmed"))
 
 
-def make_modules(cls, targets, provider, model, dry, extra=None):
+def make_modules(cls, targets, provider, model, dry, extra=None, opinion_extra=None):
     mods, recs = {}, {}
     for t in targets:
         mod = MODULES[t]
-        cfg = (ao.OpinionCfg if t == "opinions" else at.TodoCfg)(provider=provider, model=model, **(extra or {}))
+        kw = {**(extra or {}), **((opinion_extra or {}) if t == "opinions" else {})}
+        cfg = (ao.OpinionCfg if t == "opinions" else at.TodoCfg)(provider=provider, model=model, **kw)
         rec = Rec(mod, None, dry)
         obj = (ao.AgendaOpinions if t == "opinions" else at.AgendaTodos)(cls, cfg, llm=rec)
         rec.inner = obj._make_llm() if not dry else None
@@ -102,14 +103,14 @@ def make_modules(cls, targets, provider, model, dry, extra=None):
     return mods, recs
 
 
-def replay(batches, agendas_msg, gold, targets, provider, model, dry, extra=None, roster=None):
+def replay(batches, agendas_msg, gold, targets, provider, model, dry, extra=None, roster=None, opinion_extra=None):
     ad = adapt_agendas(agendas_msg)
     ccfg = ac.ClassifyCfg(provider=provider, model=model)
     cls = ac.AgendaClassifier(ad["meeting_id"], ccfg, llm=lambda u: ac.echo_llm(u))
     cls.set_agendas(ad["version"], ad["agendas"])
     cls.apply_corrections([{"seq": s, "agenda_id": a, "rev": 1} for s, a in gold.items()])
     cls.halted = "평가: 사람이 확정한 분류만 사용"          # 분류 모델은 부르지 않는다
-    mods, recs = make_modules(cls, targets, provider, model, dry, extra)
+    mods, recs = make_modules(cls, targets, provider, model, dry, extra, opinion_extra)
     if roster and "todos" in mods:
         mods["todos"].set_roster([{"user_id": p["user_id"], "name": p["name"]} for p in roster])
     ids = {a["key"]: cls._id(a["key"]) for a in cls.agendas}
@@ -324,7 +325,8 @@ def main():
     ap.add_argument("--roster", help="참석자 명단 JSON ([{user_id,name}]). 주면 담당자 이름 확인과 담당·기한 채점을 한다")
     ap.add_argument("--min-new-lines", type=int, help="새 줄이 이만큼 쌓이면 바로 호출 (기본 2). 비용을 줄이는 평가용 설정")
     ap.add_argument("--prompt", default="v1", choices=ITEM_PROMPT_VERSIONS,
-                    help="의견·할 일 프롬프트 버전 (v1 현행, v2 받아쓰기 맥락 교정). 의견과 할 일에 같이 적용되고 결과 JSON에 기록된다")
+                    help="의견·할 일 프롬프트 버전 (v1 현행, v2 받아쓰기 맥락 교정, v3 내용 규칙 고침). 의견과 할 일에 같이 적용되고 결과 JSON에 기록된다")
+    ap.add_argument("--opinion-min-lines", type=int, help="의견 호출을 시작하는 안건 줄 수 (기본 4, DEV 의 AGENDA_OPINION_MIN_LINES 와 같은 뜻)")
     ap.add_argument("--provider", default="echo")
     ap.add_argument("--model")
     ap.add_argument("--dry-run", action="store_true", help="모델을 부르지 않고 호출 수와 비용 추정만 낸다")
@@ -365,9 +367,11 @@ def main():
     t0 = time.time()
     board, cls, mods, recs = replay(batches, agendas_msg, gold, targets, a.provider, a.model, dry,
                                     {**({"min_new_lines": a.min_new_lines} if a.min_new_lines else {}), "prompt_version": a.prompt},
-                                    roster=roster)
+                                    roster=roster,
+                                    opinion_extra={"min_lines": a.opinion_min_lines} if a.opinion_min_lines else None)
     result = {"provider": a.provider, "model": a.model, "dryRun": dry, "labels": len(gold), "truthConfirmed": confirmed,
-              "criteria": CRITERIA, "minNewLines": a.min_new_lines or 2, "promptVersion": a.prompt, "targets": {}}
+              "criteria": CRITERIA, "minNewLines": a.min_new_lines or 2, "promptVersion": a.prompt,
+              "opinionMinLines": a.opinion_min_lines or ao.OpinionCfg.MIN_LINES, "targets": {}}
     total_krw, total_usd, total_calls = 0, 0.0, 0
     for t in targets:
         rec = recs[t]

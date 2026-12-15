@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from agenda_items import AgendaItemExtractor, ItemCfg, unquote_trivial, swap_rule, add_correction_rule  # noqa: E402
+from agenda_items import AgendaItemExtractor, ItemCfg, unquote_trivial, swap_rule, add_correction_rule, replace_once  # noqa: E402
 
 TASK = "agenda_opinions"
 KINDS = ("OPINION", "EVIDENCE", "CONCERN", "QUESTION")
@@ -64,6 +64,30 @@ SYSTEM_PROMPT_V2 = add_correction_rule(
     swap_rule(SYSTEM_PROMPT, 9, _V2_RULE_9), 12, "text",
     '"evidence": [[첫 번호, 끝 번호]]}]}',
     '"evidence": [[첫 번호, 끝 번호]], "corrections": [{"from": "받아쓴 말", "to": "고친 말", "line": 줄번호}]}]}')
+
+
+# v3: v1 에서 내용 규칙만 고친다 (받아쓰기 처리는 v1 그대로). 화면의 "합의되지 않은 의견" 칸은 CONCERN·QUESTION 을 모아 보여 주므로
+# 그 자리에서 풀린 걱정과 답이 나온 질문은 CONCERN·QUESTION 으로 두지 않는다. 안건 요약칸이 없는 화면에서도 논의에 나온 사실·현황이
+# 남도록 EVIDENCE 를 넓히고, 말의 성격(제안·이미 한 일·전달된 방침·다른 팀의 사례)을 바꾸지 않게 한다.
+_V3 = replace_once(SYSTEM_PROMPT, "같은 의견이 반복되거나 같은 취지의 말이 이어지면 하나로 합쳐.",
+                   "같은 의견이 반복되거나 같은 취지의 말이 이어지면 하나로 합쳐. 서로 다른 안이나 서로 다른 입장은 한 의견으로 합치지 마.")
+_V3 = replace_once(_V3, '   - "EVIDENCE": 앞의 의견의 이유나 근거로 전사에 나온 사실과 설명.',
+                   '   - "EVIDENCE": 의견의 이유나 근거, 또는 논의에 나온 사실과 현황(이미 한 일, 이미 공유하거나 정해 둔 것, 다른 사람이 정해 전달한 방침, '
+                   '다른 팀의 사례, 비용·수치 같은 상황 설명). 짝이 되는 의견이 없어도 이 안건을 이해하는 데 필요한 사실이면 만들어.')
+_V3 = replace_once(_V3, '   - "CONCERN": 우려, 걱정, 반대하는 이유.',
+                   '   - "CONCERN": 이 안건에서 아직 풀리지 않은 우려, 걱정, 반대하는 이유. 걱정에 답이나 해결책이 나와 풀렸으면 CONCERN으로 만들지 말고 '
+                   '"~이 걱정된다는 말에 ~라는 답이 있었어요"처럼 걱정과 답을 함께 OPINION 한 항목으로 써.')
+_V3 = replace_once(_V3, '   - "QUESTION": 아직 답이 나오지 않은 질문. 상대의 말을 확인하려고 되묻는 말이나 곧바로 답이 나온 질문은 만들지 마.',
+                   '   - "QUESTION": 이 안건에서 끝까지 답이 나오지 않은 질문. 상대의 말을 확인하려고 되묻는 말은 만들지 마. 답이 나온 질문은 QUESTION으로 '
+                   '만들지 말고 "~냐는 물음에 ~라는 답이 있었어요"처럼 물음과 답을 함께 OPINION 한 항목으로 써. 질문을 제안이나 의견으로 바꿔 쓰지 마. '
+                   '받아쓰기가 깨져 무엇을 묻는지 알 수 없는 말은 만들지 마.')
+_V3 = replace_once(_V3, "5. EVIDENCE는 전사에 실제로 나온 이유만 써. 이유가 전사에 없으면 만들지 마.",
+                   "5. EVIDENCE는 전사에 실제로 나온 이유와 사실만 써. 이유가 전사에 없으면 지어내지 마.")
+_V3 = replace_once(_V3, "결정이 났다고 쓰지 마(결정 여부는 따로 판정해).",
+                   'EVIDENCE의 사실·현황은 "~했다는 설명이 있었어요", "~라고 전달받았다는 설명이 있었어요"처럼 써. 말의 성격을 바꾸지 마: 제안이나 계획을 '
+                   '이미 하고 있는 일처럼, 이미 한 일이나 전달받은 방침을 "~하자는 의견"처럼 쓰지 마. 누구의 일이나 말인지(다른 팀의 사례, 다른 사람이 전한 말)가 '
+                   '전사에 나오면 빼지 마. 결정이 났다고 쓰지 마(결정 여부는 따로 판정해).')
+SYSTEM_PROMPT_V3 = _V3
 
 
 class OpinionCfg(ItemCfg):
@@ -111,6 +135,7 @@ class AgendaOpinions(AgendaItemExtractor):
     ROOT = "opinions"
     SYSTEM_PROMPT = SYSTEM_PROMPT
     SYSTEM_PROMPT_V2 = SYSTEM_PROMPT_V2
+    SYSTEM_PROMPT_V3 = SYSTEM_PROMPT_V3
     echo = staticmethod(echo_llm)
 
     def _intro(self, n_lines, need):
@@ -403,7 +428,7 @@ def selftest():
     import agenda_items as _ai
     assert OpinionCfg().prompt_version == "v1" and OpinionCfg(prompt_version="v2").prompt_version == "v2"
     try:
-        OpinionCfg(prompt_version="v3")
+        OpinionCfg(prompt_version="v4")
         assert False, "잘못된 프롬프트 버전을 못 잡음"
     except ValueError:
         pass
@@ -418,9 +443,17 @@ def selftest():
         c, _x = fresh()
         AgendaOpinions(c, OpinionCfg(provider="openai", model="m", prompt_version="v2")).llm("x")
         AgendaOpinions(c, OpinionCfg(provider="openai", model="m")).llm("x")
+        AgendaOpinions(c, OpinionCfg(provider="openai", model="m", prompt_version="v3")).llm("x")
     finally:
         _ai.call_llm = _orig_call
-    assert sent == [SYSTEM_PROMPT_V2, SYSTEM_PROMPT], "버전에 맞는 프롬프트를 모델에 보내야 함"
+    assert sent == [SYSTEM_PROMPT_V2, SYSTEM_PROMPT, SYSTEM_PROMPT_V3], "버전에 맞는 프롬프트를 모델에 보내야 함"
+    # v3: v1 에서 내용 규칙만 고친다. 받아쓰기 처리(규칙 9)와 출력 형식은 v1 그대로
+    v3 = SYSTEM_PROMPT_V3
+    assert v3 != SYSTEM_PROMPT and "corrections" not in v3 and v3.split("\n9. ")[1].split("\n")[0] == SYSTEM_PROMPT.split("\n9. ")[1].split("\n")[0]
+    assert v3.split("출력은 JSON만.")[1] == SYSTEM_PROMPT.split("출력은 JSON만.")[1], "출력 형식은 v1 과 같아야 함"
+    assert all(x in v3 for x in ("아직 풀리지 않은 우려", "끝까지 답이 나오지 않은 질문", "물음과 답을 함께 OPINION", "논의에 나온 사실과 현황",
+                                 "다른 팀의 사례", "서로 다른 입장은 한 의견으로 합치지 마", "말의 성격을 바꾸지 마", "해요체"))
+    assert "곧바로 답이 나온 질문은 만들지 마" not in v3 and "이유만 써" not in v3
 
     V2LINES = [ln(1, 0, "배포는 목요일로 하죠"), ln(2, 4000, "배포 에스티티 정확도 점검이 필요해요"),
                ln(3, 8000, "배포 비용은 이십만 원 정도예요"), ln(4, 12000, "배포 금요일은 어때요")]

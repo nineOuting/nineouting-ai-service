@@ -94,9 +94,9 @@ class Publish(unittest.TestCase):
                 CASE=case, MOCK_LOG=str(root / 'calls'),
                 GITHUB_REPOSITORY='nineOuting/nineouting-ai-service',
                 GITHUB_REF='refs/heads/develop', GITHUB_EVENT_NAME='push',
-                EXPECTED_ACCOUNT='443845329525', AWS_REGION='ap-northeast-2',
+                EXPECTED_ACCOUNT='377426330610', AWS_REGION='ap-northeast-2',
                 LOCAL_IMAGE='nineouting-verified:local',
-                TARGET_IMAGE='443845329525.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-dev-ai-service',
+                TARGET_IMAGE='377426330610.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-prod-ai-service',
                 GITHUB_SHA='1' * 40, GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1',
                 GITHUB_OUTPUT=str(root / 'output'), GITHUB_STEP_SUMMARY=str(root / 'summary'),
             )
@@ -173,7 +173,7 @@ class Publish(unittest.TestCase):
         self.assertFalse(any('{{.Id}}' in call for call in calls))
         self.assertTrue(any(call[0] == 'push' and 'amazonaws.com/' in call[1] for call in calls))
         self.assertIn(['pull', '--platform', 'linux/amd64',
-                       '443845329525.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-dev-ai-service@' + MANIFEST_DIGEST], calls)
+                       '377426330610.dkr.ecr.ap-northeast-2.amazonaws.com/nineouting-prod-ai-service@' + MANIFEST_DIGEST], calls)
         self.assertFalse(any(call[:3] == ['buildx', 'imagetools', 'create'] for call in calls))
 
     def test_failures_emit_no_verified_evidence(self):

@@ -50,6 +50,7 @@ AI-08은 새로 요약하지 않고 이 요약을 모아 배치한다. 그래서
 | `basedOnSeq` | 정수 | 이 상태에 반영한 전사 줄 중 가장 큰 `seq`. 어디까지 보고 만든 결과인지를 뜻한다 |
 | `currentAgendaId` | 안건 번호 또는 null | 지금 논의 중인 안건. 줄별 분류 결과(`agenda-classification`)의 `currentAgendaId`와 같은 값이다. 아직 연결된 줄이 없으면 `null` |
 | `agendas` | 배열 | 안건 목록의 모든 안건. 항목은 4.2 |
+| `unassigned` | 객체 또는 null | 안건 없이 시작한 회의의 전체 묶음 `{summary, opinions, todos}`. 안건에 속하지 않은 내용을 한 묶음으로 정리한 것이다. 항목 모양은 안건의 `summary`(4.3), `opinions`, `todos`와 같고, 상태·결정할 사항은 없다. 안건을 두고 시작한 회의는 `null`. 규칙은 `no-agenda-contract.md` |
 | `offTopic` | 객체 또는 null | 주제 변경 감지(AI-06). 제안이 떠 있을 때만 객체이고 아니면 `null`. 모양은 `agenda-offtopic-contract.md` 3장 |
 | `leftover` | 객체 또는 null | 미결 안건 추출(AI-07). 종료 버튼 요청을 받았거나 회의가 끝났을 때만 객체이고 아니면 `null`. 모양은 `agenda-leftover-contract.md` 3장 |
 | `todaySummary` | 객체 또는 null | 오늘 회의 요약 정리본(AI-08). `leftover`와 같은 시점에 객체이고 아니면 `null`. 안건마다 상태, 판정 근거, 요약 문장, 의견, 할 일을 묶은 사본이다. 모양은 `agenda-today-summary-contract.md` 3장 |
@@ -59,7 +60,7 @@ AI-08은 새로 요약하지 않고 이 요약을 모아 배치한다. 그래서
 | 필드 | 타입 | 설명 |
 |---|---|---|
 | `agendaId` | 안건 번호 | 안건 목록의 값 |
-| `status` | 문자열 | 안건 상태 판정(AI-04). 값과 `statusReason`은 `agenda-status-contract.md` |
+| `status` | 문자열 또는 null | 안건 상태 판정(AI-04). 값과 `statusReason`은 `agenda-status-contract.md`. 결정할 사항이 없는 안건은 `null` (`agenda-status-contract.md` 2.3) |
 | `summary` | 배열 | 그 안건의 요약 문장 전체. 항목은 4.3. 비어 있으면 보여 줄 요약이 없다는 뜻이다 |
 | `decisionPoints` | 배열 | 결정할 사항마다 상태, 결정 내용, 근거(AI-04). 안건 목록의 모든 사항이 들어 있다. 항목은 `agenda-status-contract.md` 3.1. 안건의 `status`는 이 값에서 정한다 |
 | `opinions` | 배열 | 의견·근거(AI-05) 구현 전까지 빈 배열 |
@@ -85,6 +86,7 @@ AI-08은 새로 요약하지 않고 이 요약을 모아 배치한다. 그래서
 
 - 담을 값(안건별 요약, 현재 안건)이 마지막으로 보낸 것과 달라졌을 때 보낸다. 같으면 보내지 않는다.
 - 안건이 추가·삭제되어 담을 안건이 달라졌을 때도 보낸다. 안건 목록을 아직 받지 못했으면 보내지 않는다.
+- 안건 없이 시작한 회의는 안건 목록이 비어 있어도(`agendas: []`) 보낸다. 이때 `agendas`는 빈 배열이고 내용은 `unassigned`에 담긴다.
 - 보내는 횟수는 최대 초당 1번이다 (연동 API 초안 7장 4번). 요약은 약 1분 주기로 갱신하므로 실제로는 훨씬 드물다.
 - 회의 `end` 알림을 처리하면서 요약이 바뀌었으면 마지막 상태를 보낸다. 연동 API 초안 3.2에는 `final` 칸이 없으므로, 백엔드는 가장 큰 `version`을 최종으로 본다.
 
@@ -121,7 +123,7 @@ AI-08은 새로 요약하지 않고 이 요약을 모아 배치한다. 그래서
 
 | 필드 | 타입 | `edit` | `confirm` | 설명 |
 |---|---|---|---|---|
-| `agendaId` | 안건 번호 | 필수 | 필수 | 문장이 속한 안건 |
+| `agendaId` | 안건 번호 또는 null | 필수 | 필수 | 문장이 속한 안건. 전체 묶음(`unassigned`)의 문장이면 `null`. 키를 빼면 거절한다 |
 | `itemId` | 문자열 | 필수 | 필수 | 4.3의 문장 번호 |
 | `action` | 문자열 | 필수 | 필수 | `"edit"`(문장을 고침) 또는 `"confirm"`(확인 필요를 확인함) |
 | `text` | 문자열 | 필수 | 없음 | 사용자가 고친 문장. 비어 있으면 안 된다 |
@@ -141,6 +143,8 @@ AI-08은 새로 요약하지 않고 이 요약을 모아 배치한다. 그래서
 | 5 | 고쳤거나 확인한 안건은 다음 요약 주기에 바로 다시 요약한다 (7장). 고친 문장은 같은 안건의 다른 문장을 만들 때 맥락과 "다시 쓰지 말 것"으로만 쓴다 |
 | 6 | 안건 목록에 없는 `agendaId`도 받아서 보관한다. 안건 목록이 늦게 도착한 경우일 수 있어서다 (`agenda-contract.md` 7.3과 같은 방식). 목록에서 사라진 안건이면 8장대로 버린다 |
 | 7 | `rev`가 같거나 작아서 반영하지 않은 항목은 응답의 `ignored`에 담는다 |
+| 8 | `agendaId`가 `null`이면 전체 묶음의 문장으로 처리한다. 안건을 두고 시작한 회의에서는 받아 두기만 하고 보드에 나오지 않는다 |
+| 9 | 전체 묶음의 고친 문장은 근거 줄이 회의 중 추가된 안건으로 옮겨 가도 전체 묶음에 남고 `needsCheck`가 켜진다 (`no-agenda-contract.md` 2장) |
 
 ### 5.4 응답
 
@@ -261,6 +265,7 @@ AI-02·03·04·05·06의 결과가 모두 안건 보드로 모이도록, 어디�
 |---|---|
 | `examples/api/agenda-board-put.json` | 안건 보드 한 번의 본문 (고친 문장, 확인 필요, 요약이 비어 있는 안건 포함, 안건마다 `decisionPoints`) |
 | `examples/api/agenda-board-decision-points-put.json` | 안건 보드의 새 모양 (`decisionPoints`, 결정·결정 확인 필요·미결·논의 전 사항과 사람이 고친 결정 내용 포함) |
+| `examples/api/agenda-board-unassigned-put.json` | 안건 없이 시작해 회의 중에 안건 하나를 추가한 회의의 보드 (`unassigned` 전체 묶음, 새 안건으로 근거 줄이 옮겨 가 확인 필요가 켜진 고친 문장 포함) |
 | `examples/api/agenda-summary-edits-post.json` | 사람이 고친 요약과 확인 표시 |
 
 예시의 내용은 형식을 보여 주기 위해 만든 것이며 실제 회의가 아니다. 안건 번호는 연동 API 초안의 예시처럼 숫자로 썼다 (`agenda-contract.md`의 예시 파일은 문자열이다).

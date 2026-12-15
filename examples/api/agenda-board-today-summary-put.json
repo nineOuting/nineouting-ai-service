@@ -169,6 +169,7 @@
       "todos": []
     }
   ],
+  "unassigned": null,
   "offTopic": null,
   "leftover": {
     "requestRev": 3,
@@ -415,6 +416,7 @@
         "opinions": [],
         "todos": []
       }
-    ]
+    ],
+    "unassigned": null
   }
 }

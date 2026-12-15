@@ -483,6 +483,34 @@ def selftest():
     t.process()
     assert [x["needsCheck"] for x in items(t) if x["id"] == "old-1"] == [False]
 
+    # 11-1) 사람이 회의 중 직접 추가한 할 일: 근거가 비어도 보드에 남고, 다시 처리해도 지우거나 덮어쓰지 않는다
+    seen = []
+    c, t = fresh(llm=lambda u: seen.append(u) or echo_llm(u), roster=ROSTER)
+    hand = {"agenda_id": "a1", "item_id": "hand-1", "action": "edit", "task": "회의록 공유", "assignee_name": "철수",
+            "assignee_user_id": None, "due_text": None, "evidence_seqs": [], "rev": 1}
+    assert t.apply_edits([hand])["applied"] == 1
+    assert t.process() == 0 and [x["id"] for x in items(t)] == ["hand-1"], "줄이 없어 모델을 부르지 않아도 직접 추가한 할 일은 보드에 있다"
+    feed(c, [L1, L2], 5000)
+    t.apply_edits([{"agenda_id": "a1", "item_id": "old-2", "action": "edit", "task": "근거 있는 고친 할 일", "assignee_name": None,
+                    "assignee_user_id": None, "due_text": None, "evidence_seqs": [2], "rev": 1}])
+    assert t.process() == 1
+    assert "- (근거 줄이 이 전사에 없음) 회의록 공유 / 담당: 철수" in seen[-1], "모델에는 이미 있는 항목으로 보여 같은 할 일을 다시 만들지 않게 한다"
+    b = items(t)
+    mine = [x for x in b if x["id"] == "hand-1"]
+    assert mine == [{"id": "hand-1", "task": "회의록 공유", "assigneeName": "철수", "assigneeStatus": MATCHED, "assigneeUserId": 7,
+                     "dueText": None, "evidenceSeqs": [], "edited": True, "needsCheck": False, "unclear": False}], mine
+    assert [x["id"] for x in b[:2]] == ["old-2", "hand-1"] and not any(x["edited"] for x in b[2:]), "고친 항목이 앞, 근거 없는 항목은 고친 항목 중 뒤"
+    feed(c, [ln(3, 9000, "배포 체크리스트는 영희가 할게요")], 10000, edits=[{"id": 1, "rev": 1, "deleted": True}])
+    t.process(final=True)
+    assert [x["needsCheck"] for x in items(t) if x["id"] == "hand-1"] == [False], "근거가 없으니 줄이 바뀌어도 확인 필요를 켜지 않는다"
+    assert t.apply_edits([dict(hand, task="회의록 공유 (수정)", rev=2)])["applied"] == 1
+    assert [x["task"] for x in items(t) if x["id"] == "hand-1"] == ["회의록 공유 (수정)"], "직접 추가한 할 일도 다시 고칠 수 있다"
+    c, t = fresh(llm=echo_llm, max_items=2)                                          # 직접 추가한 할 일도 상한 안에서 자리를 차지한다
+    t.apply_edits([dict(hand, item_id=f"hand-{k}") for k in range(1, 3)])
+    feed(c, [L1, L2, L3, L4], 13000)
+    t.process()
+    assert [x["id"] for x in items(t)] == ["hand-1", "hand-2"]
+
     # 12) 줄이 다른 안건으로 옮겨 가면 기다리지 않고 다시 처리한다. 줄이 모두 사라지면 AI 항목을 비운다 (고친 항목은 남긴다)
     c, t = fresh(llm=echo_llm)
     feed(c, [L1, L2, L3], 9000)
@@ -609,6 +637,25 @@ def selftest():
     c, t = fresh(llm=lambda u: todo_ans("에스티티 정확도를 점검해야 해요", TFIX))
     feed(c, V2LINES, 9000)
     assert t.process() == 1 and len(items(t)) == 1 and t.calls == 1
+
+    # 15-1) 안건 없이 시작한 회의 (no-agenda-contract.md): 전체 묶음의 할 일도 뽑는다. 고침은 agendaId null 로 온다
+    from agenda_classifier import UNASSIGNED as BUNDLE     # 이 파일의 UNASSIGNED 는 담당자 미정 표시라 이름을 바꿔 쓴다
+    seen = []
+    c, t = fresh(agendas=(), llm=lambda u: seen.append(u) or echo_llm(u), roster=ROSTER)
+    c.set_agendas(1, [])
+    feed(c, [L1, L2], 5000)
+    assert t.process() == 1 and "제목: 안건 없음" in seen[-1]
+    b = t.board_items()
+    assert set(b) == {BUNDLE} and b[BUNDLE] and b[BUNDLE][0]["evidenceSeqs"] == [1], b
+    iid = b[BUNDLE][0]["id"]
+    r = t.apply_edits([{"agenda_id": None, "item_id": iid, "action": "edit", "task": "고친 할 일", "assignee_name": None,
+                        "assignee_user_id": None, "due_text": None, "evidence_seqs": [1], "rev": 1}])
+    assert r == {"applied": 1, "ignored": []}, r
+    assert [x["task"] for x in t.board_items()[BUNDLE] if x["id"] == iid] == ["고친 할 일"]
+    c, t = fresh()
+    feed(c, [L1], 5000)
+    t.process()
+    assert set(t.board_items()) == {"a1", "a2"}, "안건을 두고 시작한 회의에는 전체 묶음이 없다"
 
     # 16) 로그에는 전사, 이름, 할 일 문장이 남지 않는다
     logging.getLogger("ai-service").removeHandler(h)

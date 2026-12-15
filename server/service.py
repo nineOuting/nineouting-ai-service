@@ -119,6 +119,8 @@ def summarize_cfg_from_env(env=None, cfg=None):
     """환경변수 -> 안건별 요약 설정. 모델은 요약과 같은 LLM_PROVIDER, LLM_MODEL 을 쓴다.
     AGENDA_SUMMARY_REFRESH_SEC(새 줄이 1개일 때 기다리는 시간, 기본 60초), MAX_AGENDA_SUMMARY_CALLS_PER_MEETING(회의당 호출 상한, 기본 300)
     AGENDA_SUMMARY_PROMPT(안건 요약 프롬프트 버전, 기본 v1. v7 은 해요체와 맥락 교정, v8 은 v7 + 마침표·숫자 표기 그대로. 값이 틀리면 ConfigError)
+    AGENDA_UNASSIGNED_SEGMENT_SEC(안건 없이 시작한 회의의 전체 묶음 요약을 나누는 회의 시간 구간, 기본 300초. 0 이면 나누지 않음. 음수면 ConfigError)
+    AGENDA_UNASSIGNED_SEGMENT_SENTENCES(전체 묶음 구간마다 문장 수, 기본 1. 1 이상의 정수가 아니면 ConfigError)
     """
     env = os.environ if env is None else env
     cfg = cfg or cfg_from_env(env)
@@ -129,6 +131,22 @@ def summarize_cfg_from_env(env=None, cfg=None):
                 kw[name] = int(env[key])
             except ValueError:
                 raise ConfigError(f"{key} 는 정수여야 함: {env[key]}")
+    seg = (env.get("AGENDA_UNASSIGNED_SEGMENT_SEC") or "").strip()
+    if seg:
+        try:
+            kw["unassigned_segment_sec"] = int(seg)
+        except ValueError:
+            raise ConfigError(f"AGENDA_UNASSIGNED_SEGMENT_SEC 는 0 이상의 정수여야 함: {seg}")
+        if kw["unassigned_segment_sec"] < 0:
+            raise ConfigError(f"AGENDA_UNASSIGNED_SEGMENT_SEC 는 0 이상의 정수여야 함: {seg}")
+    seg_n = (env.get("AGENDA_UNASSIGNED_SEGMENT_SENTENCES") or "").strip()
+    if seg_n:
+        try:
+            kw["unassigned_segment_sentences"] = int(seg_n)
+        except ValueError:
+            raise ConfigError(f"AGENDA_UNASSIGNED_SEGMENT_SENTENCES 는 1 이상의 정수여야 함: {seg_n}")
+        if kw["unassigned_segment_sentences"] < 1:
+            raise ConfigError(f"AGENDA_UNASSIGNED_SEGMENT_SENTENCES 는 1 이상의 정수여야 함: {seg_n}")
     prompt = (env.get("AGENDA_SUMMARY_PROMPT") or "").strip()
     if prompt:
         if prompt not in PROMPT_VERSIONS:

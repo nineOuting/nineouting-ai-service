@@ -10,6 +10,9 @@
   opinion         의견 하나                            원래 글 그대로
   todo            할 일 하나                           글: {할 일} ({담당자}, {기한}[, 할 일 확인 필요])
 
+안건에 속하지 않은 내용(unassigned, docs/api/no-agenda-contract.md)의 요약·의견·할 일도 같은 규칙으로 재료가 된다.
+안건 번호는 None, 제목은 "" 이고 모든 안건 뒤에 둔다. 결정할 사항이 없으므로 결정·미결 줄은 없다.
+
 의견은 같은 안건의 요약 문장이 이미 담은 것이면 재료로 쓰지 않는다 (opinion_covered). 실제 회의 요약에서는 요약 문장이
 안건의 줄을 넓게 덮고 의견이 그 안의 한두 줄을 다시 짚어, 둘 다 넣으면 같은 말이 논의 칸에 되풀이됐다
 (2026-11-03 녹음 19분: 의견 24개 모두 근거 줄이 요약 문장 근거 안에 있었고, 개발 기간 "2주"가 3번 적힘).
@@ -27,7 +30,7 @@
 "이야기가 나옴" → "이야기가 나왔다는 의견이 나옴" 같은 겹문장).
 
 재료마다 이름 붙은 조각(parts)도 만든다. AI 가 채우는 표 필드의 칸 값은 이 조각에서만 뽑는다 (명세 7.6, table.py).
-  모든 재료       안건, 종류
+  모든 재료       안건(안건에 속하지 않은 내용에는 없음), 종류
   결정            결정할 사항(짝이 맞는 문구가 있을 때), 결정 내용
   미결            결정할 사항(같음), 미결 내용
   결정 확인 필요  결정할 사항(같음), 결정 후보
@@ -46,12 +49,13 @@ TODO_UNCLEAR = "할 일 확인 필요"
 
 
 def build_materials(agendas: list[dict], summary: dict) -> list[Material]:
-    """요약의 안건 순서대로 재료를 만들고 m1 부터 번호를 붙인다."""
+    """요약의 안건 순서대로, 그 뒤에 안건에 속하지 않은 내용으로 재료를 만들고 m1 부터 번호를 붙인다."""
     titles = {a["agendaId"]: a for a in agendas}
     drafts = []                                     # (order, 번호 없는 재료 칸들)
-    for ai, agenda in enumerate(summary.get("agendas") or []):
-        info = titles[agenda["agendaId"]]
-        drafts += _point_items(ai, agenda, info)
+    blocks = summary_blocks(summary)
+    for ai, agenda in enumerate(blocks):
+        if agenda.get("agendaId") is not None:
+            drafts += _point_items(ai, agenda, titles[agenda["agendaId"]])
         for i, item in enumerate(agenda.get("summary") or []):
             drafts.append(_item(ai, "summary", i, item, "요약", item["text"], (("문장", item["text"]),)))
         covered = summary_seqs(agenda)
@@ -65,11 +69,18 @@ def build_materials(agendas: list[dict], summary: dict) -> list[Material]:
 
     materials = []
     for n, (ai, fields) in enumerate(sorted(drafts, key=lambda d: d[1]["order"]), 1):
-        agenda_id = summary["agendas"][ai]["agendaId"]
-        title = titles[agenda_id]["title"]
-        parts = (("안건", title), ("종류", fields["label"]), *fields.pop("parts"))
+        agenda_id = blocks[ai].get("agendaId")
+        title = titles[agenda_id]["title"] if agenda_id is not None else ""
+        parts = ((("안건", title),) if title else ()) + (("종류", fields["label"]), *fields.pop("parts"))
         materials.append(Material(ref=f"m{n}", agenda_id=agenda_id, agenda_title=title, parts=parts, **fields))
     return materials
+
+
+def summary_blocks(summary: dict) -> list[dict]:
+    """요약의 안건들과, 있으면 그 뒤에 안건에 속하지 않은 내용(unassigned). 뒤의 것은 agendaId·decisionPoints 가 없다."""
+    unassigned = summary.get("unassigned")
+    return [*(summary.get("agendas") or []),
+            *([{key: unassigned.get(key) for key in ("summary", "opinions", "todos")}] if unassigned else [])]
 
 
 def summary_seqs(agenda: dict) -> set:

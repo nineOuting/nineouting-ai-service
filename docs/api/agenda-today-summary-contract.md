@@ -162,13 +162,14 @@
 | `requestRev` | 마지막으로 반영한 종료 버튼 요청의 `rev`. 요청 없이 `end`만 온 경우 `null` (`leftover`와 같은 값) |
 | `final` | 회의가 끝났다. 이때의 값이 마지막이다 |
 | `agendas` | 안건마다 한 칸. **보드 `agendas[]`와 같은 순서**이고 안건 목록의 모든 안건이 들어 있다 |
+| `unassigned` | 같은 시점 보드의 `unassigned`(안건 없이 시작한 회의의 전체 묶음 `{summary, opinions, todos}`) 사본. 안건을 두고 시작한 회의는 `null`. 상태가 없어 `leftover`에는 들어가지 않는다 (`no-agenda-contract.md`) |
 
 ### 3.1 안건 한 칸 (`agendas[]`)
 
 | 칸 | 타입 | 뜻 |
 |---|---|---|
 | `agendaId` | 보드와 같음 | 안건 번호. 받은 타입 그대로다 |
-| `status` | 문자열 | `NOT_STARTED`, `UNDECIDED`, `DECIDED`, `DECISION_CHECK` 중 하나. **종료를 확정한다고 가정한 값**이다 |
+| `status` | 문자열 또는 null | `NOT_STARTED`, `UNDECIDED`, `DECIDED`, `DECISION_CHECK` 중 하나. **종료를 확정한다고 가정한 값**이다. 결정할 사항이 없는 안건은 `null`이고 `statusReason`도 `null`, `decisionPoints`는 빈 배열이다 (`agenda-status-contract.md` 2.3) |
 | `statusReason` | 객체 또는 null | `{text, evidenceSeqs}`. `NOT_STARTED`면 `null`. 아래 3.2 |
 | `summary[]` | 배열 | 같은 시점 보드의 요약 문장(AI-03) 사본. `id`, `text`, `evidenceSeqs`, `edited`, `needsCheck` |
 | `opinions[]` | 배열 | 같은 시점 보드의 의견(AI-05) 사본. `id`, `kind`, `text`, `evidenceSeqs`, `edited`, `needsCheck` |
@@ -209,7 +210,7 @@
 | 값 | 뜻 |
 |---|---|
 | `built` | 마지막으로 낸 보드에 정리본이 있었다 |
-| `agendas`, `decided`, `todos` | 마지막 정리본의 안건 수, 그중 `DECIDED`인 안건 수, 할 일 수 (없으면 0) |
+| `agendas`, `decided`, `todos` | 마지막 정리본의 안건 수, 그중 `DECIDED`인 안건 수, 할 일 수 (없으면 0). 할 일 수에는 전체 묶음의 할 일도 들어간다 |
 | `failures` | 정리본을 만들다 실패한 횟수 |
 
 ## 6. 설정, 지표

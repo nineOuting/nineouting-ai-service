@@ -111,13 +111,14 @@ def adapt_event(msg):
 
 def _decision_points(a, where):
     """안건의 결정할 사항 (agenda-contract.md 4.2.1). 반환: (사항 목록 또는 None, 프롬프트에 쓸 한 줄 문자열).
-    decisionPoints 가 있으면 1개 이상이어야 하고, 사항마다 번호(decisionPointId, 안건 안에서 겹치지 않음), position, text 가 있어야 한다.
+    decisionPoints 는 배열이고(빈 배열이면 결정할 사항이 없는 안건), 사항마다 번호(decisionPointId, 안건 안에서 겹치지 않음), position, text 가 있어야 한다.
+    사항이 없으면 프롬프트에 쓸 문자열은 "없음"이다 (전체 묶음과 같은 표기).
     없으면 전환 기간의 옛 모양이다: decisionPoint 문자열 하나를 받고 사항 목록은 None (번호 없는 사항 1개로 본다)."""
     raw = a.get("decisionPoints")
     if raw is None:
         return None, _need(a, "decisionPoint", str, where)
-    if not isinstance(raw, list) or not raw:
-        raise AdapterError(f"{where}: 'decisionPoints' 는 1개 이상의 배열이어야 함")
+    if not isinstance(raw, list):
+        raise AdapterError(f"{where}: 'decisionPoints' 는 배열이어야 함")
     pts, seen = [], set()
     for p in raw:
         if not isinstance(p, dict):
@@ -135,7 +136,7 @@ def _decision_points(a, where):
             raise AdapterError(f"{pw}: text가 비어 있음")
         pts.append({"id": pid, "key": pk, "position": _need(p, "position", int, pw), "text": text.strip()})
     pts.sort(key=lambda p: p["position"])
-    return pts, " / ".join(p["text"] for p in pts)
+    return pts, " / ".join(p["text"] for p in pts) or "없음"
 
 
 def adapt_agendas(msg):
@@ -204,6 +205,13 @@ def adapt_corrections(msg):
     return {"meeting_id": meeting_id, "meeting_id_raw": raw_id, "corrections": out}
 
 
+def _agenda_or_null(e, where):
+    """수정 요청의 agendaId. null 이면 전체 묶음(unassigned)의 항목이다 (no-agenda-contract.md 4장). 키가 아예 없으면 실수로 보고 거절한다."""
+    if "agendaId" not in e:
+        raise AdapterError(f"{where}: 'agendaId' 가 없음 (전체 묶음이면 null)")
+    return None if e["agendaId"] is None else _need(e, "agendaId", (str, int), where)
+
+
 def adapt_summary_edits(msg):
     """사람이 고친 요약 (agenda-summary-contract.md 5장) -> {"meeting_id", "edits"}.
     edit 은 text 와 evidenceSeqs(1개 이상)가 필수이고, confirm 은 없어도 된다."""
@@ -214,7 +222,7 @@ def adapt_summary_edits(msg):
         if not isinstance(e, dict):
             raise AdapterError("edits: 항목이 객체가 아님")
         where = f"summary edit itemId={e.get('itemId', '?')}"
-        aid = _need(e, "agendaId", (str, int), where)
+        aid = _agenda_or_null(e, where)
         iid = _need(e, "itemId", str, where)
         if not iid:
             raise AdapterError(f"{where}: 'itemId' 가 비어 있음")
@@ -295,7 +303,8 @@ def _opt_str(d, key, where):
 
 def adapt_item_edits(msg):
     """사람이 고친 의견·할 일 (agenda-opinions-contract.md 5장) -> {"meeting_id", "edits"}.
-    edit 은 evidenceSeqs(1개 이상)가 필수이고, 의견은 text·kind, 할 일은 task 가 필수다. confirm 은 없어도 된다."""
+    edit 은 evidenceSeqs 가 필수이고, 의견은 text·kind, 할 일은 task 가 필수다. confirm 은 없어도 된다.
+    의견의 evidenceSeqs 는 1개 이상, 할 일은 빈 배열도 된다 (사람이 회의 중 직접 추가한 할 일은 근거 발언이 없다)."""
     meeting_id, raw_id = _meeting_id(msg, "item-edits")
     items = _need(msg, "edits", list, "edits")
     out = []
@@ -303,7 +312,7 @@ def adapt_item_edits(msg):
         if not isinstance(e, dict):
             raise AdapterError("edits: 항목이 객체가 아님")
         where = f"item edit itemId={e.get('itemId', '?')}"
-        aid = _need(e, "agendaId", (str, int), where)
+        aid = _agenda_or_null(e, where)
         target = _need(e, "target", str, where)
         if target not in ("opinion", "todo"):
             raise AdapterError(f"{where}: 'target' 은 opinion 또는 todo 여야 함 ({target})")
@@ -316,8 +325,10 @@ def adapt_item_edits(msg):
         row = {"agenda_id": aid, "target": target, "item_id": iid, "action": action, "rev": _need(e, "rev", int, where)}
         if action == "edit":
             ev = _need(e, "evidenceSeqs", list, where)
-            if not ev or any(isinstance(x, bool) or not isinstance(x, int) for x in ev):
-                raise AdapterError(f"{where}: 'evidenceSeqs' 는 1개 이상의 정수 배열이어야 함")
+            if any(isinstance(x, bool) or not isinstance(x, int) for x in ev):
+                raise AdapterError(f"{where}: 'evidenceSeqs' 는 정수 배열이어야 함")
+            if not ev and target == "opinion":
+                raise AdapterError(f"{where}: 의견의 'evidenceSeqs' 는 1개 이상이어야 함")
             row["evidence_seqs"] = ev
             if target == "opinion":
                 text = _need(e, "text", str, where)
@@ -518,8 +529,10 @@ def selftest():
     _DROP = object()
     for change in ({"action": "delete"}, {"text": _DROP}, {"text": "  "}, {"evidenceSeqs": _DROP}, {"evidenceSeqs": []},
                    {"evidenceSeqs": ["1"]}, {"evidenceSeqs": [True]}, {"rev": "1"}, {"rev": _DROP}, {"itemId": ""},
-                   {"itemId": 5}, {"agendaId": None}, {"agendaId": _DROP}, {"action": _DROP}):
+                   {"itemId": 5}, {"agendaId": True}, {"agendaId": _DROP}, {"action": _DROP}):
         bad_edit(**change)
+    un = adapt_summary_edits({"meetingId": "m", "edits": [{"agendaId": None, "itemId": "i", "action": "confirm", "rev": 1}]})
+    assert un["edits"][0]["agenda_id"] is None, "agendaId 가 null 이면 전체 묶음의 문장"
     for bad in ({"meetingId": "m"}, {"meetingId": "m", "edits": {}}, {"meetingId": "m", "edits": ["x"]}, {"edits": []}):
         try:
             adapt_summary_edits(bad)
@@ -580,10 +593,14 @@ def selftest():
             return
         raise SystemExit(f"잘못된 고친 의견·할 일을 못 잡음: {change}")
     for change in ({"target": "summary"}, {"target": _DROP}, {"action": "delete"}, {"action": _DROP}, {"itemId": ""}, {"itemId": 5},
-                   {"agendaId": None}, {"agendaId": _DROP}, {"rev": "1"}, {"rev": _DROP}, {"evidenceSeqs": _DROP},
-                   {"evidenceSeqs": []}, {"evidenceSeqs": ["1"]}, {"evidenceSeqs": [True]}):
+                   {"agendaId": True}, {"agendaId": _DROP}, {"rev": "1"}, {"rev": _DROP}, {"evidenceSeqs": _DROP},
+                   {"evidenceSeqs": ["1"]}, {"evidenceSeqs": [True]}, {"evidenceSeqs": None}):
         bad_item(oko, **change)
         bad_item(okt, **change)
+    bad_item(oko, evidenceSeqs=[])                           # 의견은 근거가 있어야 한다
+    r = adapt_item_edits({"meetingId": "m", "edits": [dict(okt, evidenceSeqs=[])]})["edits"][0]
+    assert r["evidence_seqs"] == [] and r["task"] == "일", "사람이 직접 추가한 할 일은 근거가 비어도 된다"
+    assert adapt_item_edits({"meetingId": "m", "edits": [dict(okt, agendaId=None)]})["edits"][0]["agenda_id"] is None, "전체 묶음의 할 일"
     for change in ({"text": _DROP}, {"text": "  "}, {"kind": _DROP}, {"kind": "MAYBE"}, {"kind": 5}):
         bad_item(oko, **change)
     for change in ({"task": _DROP}, {"task": "  "}, {"assigneeName": 5}, {"dueText": 5}, {"assigneeUserId": True},
@@ -634,7 +651,9 @@ def selftest():
     with_dp = lambda dps: dict(dbase, agendas=[dict(dag, decisionPoints=dps)])
     r = adapt_agendas(with_dp([{"decisionPointId": 2, "position": 2, "text": " 둘째 "}, {"decisionPointId": 1, "position": 1, "text": "첫째"}]))
     assert r["agendas"][0]["decision_point"] == "첫째 / 둘째" and r["agendas"][0]["points"][1]["text"] == "둘째", "position 순으로 합치고 앞뒤 공백을 뗀다"
-    for bad in ([], "x", [1], [{"decisionPointId": 1, "position": 1}], [{"position": 1, "text": "t"}], [{"decisionPointId": 1, "position": 1, "text": " "}],
+    r = adapt_agendas(with_dp([]))["agendas"][0]
+    assert r["points"] == [] and r["decision_point"] == "없음", "결정할 사항이 없는 안건 (빈 배열)"
+    for bad in ("x", {}, None, [1], [{"decisionPointId": 1, "position": 1}], [{"position": 1, "text": "t"}], [{"decisionPointId": 1, "position": 1, "text": " "}],
                 [{"decisionPointId": " ", "position": 1, "text": "t"}], [{"decisionPointId": 1, "position": "1", "text": "t"}],
                 [{"decisionPointId": 1, "position": 1, "text": "a"}, {"decisionPointId": "1", "position": 2, "text": "b"}]):
         try:

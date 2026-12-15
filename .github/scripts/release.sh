@@ -70,10 +70,10 @@ if [[ "$mode" == main && -z "$existing" ]]; then
   # 기다리지 않는다 (2026-12-02). 짝이 아직 없으면 그냥 끝내고, 같은 코드의 dev release가 끝날 때 main release를 다시 부른다
   dev_tag=$(find_dev_pair)
   if [[ -z "$dev_tag" ]]; then
-    msg="main과 코드가 같은 dev 사전 릴리스가 아직 없습니다. dev CI가 끝나면 이어서 정식 릴리스와 배포를 합니다 (dev CI가 실패했거나 main에만 있는 변경이 있으면 진행되지 않음)"
-    echo "::notice::$msg"
-    echo "### 정식 릴리스 대기: $msg" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-    exit 0
+    msg="main과 코드가 같은 dev 사전 릴리스가 아직 없습니다. 검증 이미지 게시와 사전 릴리스를 먼저 완료한 뒤 main 릴리스를 다시 실행해야 합니다"
+    echo "::error::$msg"
+    echo "### 정식 릴리스 차단: $msg" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+    exit 1
   fi
   dev_image=$(gh release view "$dev_tag" --json body -q .body | grep -oE '[a-z0-9./-]+@sha256:[0-9a-f]{64}' | head -n 1 || true)
   [[ -n "$dev_image" ]] || { echo "::error::$dev_tag 릴리스 본문에 DEV 이미지가 없습니다" >&2; exit 1; }

@@ -1,9 +1,9 @@
 # nineouting-ai-service
 
-AI 회의 중재 어시스턴트의 **AI 서비스**. 백엔드가 보내는 회의 전사 줄을 받아 회의 요약을 만들고, 안건에 줄을 자동 분류한다. 이후 안건별 요약·안건 상태 판정으로 확장한다.
+AI 회의 중재 어시스턴트의 **AI 서비스**. 백엔드가 보내는 회의 전사 줄을 안건별로 분류하고 요약·결정 상태·의견·할 일을 안건 보드로 정리한다. 회의가 끝나면 회의록 초안을 만들고, 지난 회의록과 첨부 자료를 검색해 챗봇 질문에 답한다.
 
 - 언어와 프레임워크: Python, FastAPI
-- 이 저장소의 역할: 전사 입력 수신, 요약 생성, 안건 자동 분류, (예정) 안건별 요약·상태 판정
+- 이 저장소의 역할: 전사 입력 수신, 안건 분류, 안건별 요약·상태 판정·의견·할 일 정리, 회의록 초안, 회의록 양식 가져오기, RAG 검색과 챗봇
 - 이 저장소가 하지 않는 것: 음성 인식(STT 서버), 회의·사용자 데이터 저장(백엔드), 배포 설정(클라우드)
 
 ## 서비스 안에서의 위치
@@ -13,14 +13,17 @@ flowchart LR
     A["브라우저"] -->|"음성 (WebSocket)"| B["STT 서버"]
     B -->|"전사 줄 0.5초"| C["백엔드"]
     C -->|"회의 알림: 즉시<br>줄 묶음: 10초"| D["AI 서비스<br>(이 저장소)"]
-    C -->|"안건 목록·고친 분류"| D
-    D -->|"회의 중 요약, 안건 분류: PUT"| C
+    C -->|"안건 목록·사용자가 고친 내용"| D
+    D -->|"회의 중 요약, 안건 분류, 안건 보드: PUT"| C
+    C -->|"회의록 초안 요청, 문서 넣기, 챗봇 질문"| D
+    D -->|"회의록 초안, 문서 처리 결과: 콜백"| C
 ```
 
 - 백엔드가 AI 서비스로 **밀어 주는(push)** 방식이다. 요청은 받는 즉시 응답하고, 요약은 뒤에서 처리한다.
 - 회의 중 요약은 AI 서비스가 백엔드로 `PUT`으로 보낸다 (요약이 바뀔 때마다). 형식은 `docs/api/output-contract.md`에 있다.
-- 안건 목록(전체)과 사람이 고친 분류는 백엔드가 AI 서비스로 보내고, 줄별 안건 분류 결과는 AI 서비스가 백엔드로 `PUT`한다. 형식은 `docs/api/agenda-contract.md`(v0.1 초안, 백엔드 확인 전)에 있다.
-- 안건 보드, 오늘 회의 요약, 회의록 초안, 챗봇은 백엔드와 합의한 연동 API 초안을 따르며 이 저장소에는 아직 없다.
+- 안건 목록(전체)과 사람이 고친 분류는 백엔드가 AI 서비스로 보내고, 줄별 안건 분류 결과는 AI 서비스가 백엔드로 `PUT`한다. 형식은 `docs/api/agenda-contract.md`에 있다.
+- 안건별 요약·상태·의견·할 일, 미결 안건, 오늘 회의 요약은 안건 보드 하나에 담아 `PUT`한다.
+- 회의록 초안(`minutes/`)과 RAG·챗봇(`rag/`)은 같은 서버의 `/internal/minutes`, `/internal/rag` 주소로 받는다.
 
 ## 현재 상태
 
@@ -36,17 +39,19 @@ flowchart LR
 | 프롬프트 캐시 지표 | 구현 | 입력 토큰 중 캐시에서 읽은 수 `ai.llm.input_tokens.cache_read`, 캐시에 쓴 수 `ai.llm.input_tokens.cache_write`(카운터, 속성은 토큰 사용량 지표와 같음). 적중률 = cache_read ÷ `gen_ai.client.token.usage`(input)의 합. 응답에 캐시 칸이 없으면 세지 않고, 쓰기 토큰은 공급자가 알려 줄 때만 센다. 읽은 토큰은 일반 입력보다 싸고 쓴 토큰은 더 비쌀 수 있으므로(공급자 가격표 확인) DEV에서 `/metrics`로 적중률과 쓰기량을 본 뒤 호출 구조(지시문을 앞에 고정)를 조정한다. 회의 진행 중 처리 호출만 대상(RAG·회의록 초안 제외). gpt-6-luna 는 읽기·쓰기 토큰을 모두 알려 준다(2026-11-24 실측: 처음 호출은 입력 3,470토큰 중 3,467이 쓰기, 같은 앞부분의 두 번째 호출은 3,458이 읽기) |
 | Bedrock 호출 | 미구현 | 리전·모델 ID 확인 후 추가 |
 | 안건 자동 분류 | 구현, 1차 평가 완료 | 줄마다 안건 하나 또는 해당 없음. 직전 대화와 사람이 고친 예를 함께 보여 줌. 사람이 고친 줄은 고정. 결과는 새로 분류했거나 바뀐 줄만 PUT (`docs/eval/agenda-classification-eval-v1.md`) |
-| 안건별 요약 | 구현, 평가 전 | 안건마다 그 안건의 줄만 모아 2~3문장으로 요약하고 문장마다 근거 줄을 붙임. 사람이 고친 문장은 고정하고 근거가 달라지면 "확인 필요" 표시. 안건 보드 전체 상태를 PUT (`docs/api/agenda-summary-contract.md`) |
-| 안건 상태 판정 | 구현, 평가 전 | 안건마다 아직 안 다룸·논의 중·결정·미결·결정 확인 필요 중 하나와 근거 줄을 안건 보드에 담음. 줄이 있는 안건만 모델이 결정 여부를 판정하고, 결정에는 근거 줄이 필수 (`docs/api/agenda-status-contract.md`) |
-| 안건별 의견·할 일 정리 | 구현, 평가 전 | 안건마다 주요 의견·근거와 할 일(담당자·기한)을 안건 보드에 담음. 의견과 할 일은 모델을 따로 부르고 그 안건의 원문 줄만 입력으로 씀. 참석자 명단은 안건 목록 요청의 선택 필드로 받아 담당자 이름을 코드로 맞춤. 사람이 고친 항목은 고정하고 근거가 달라지면 "확인 필요" 표시 (`docs/api/agenda-opinions-contract.md`) |
+| 안건별 요약 | 구현, 1차 평가 완료 | 안건마다 그 안건의 줄만 모아 2~3문장으로 요약하고 문장마다 근거 줄을 붙임. 사람이 고친 문장은 고정하고 근거가 달라지면 "확인 필요" 표시. 안건 보드 전체 상태를 PUT (`docs/api/agenda-summary-contract.md`, 평가 `docs/eval/agenda-summary-eval-v1.md`) |
+| 안건 상태 판정 | 구현 | 안건마다 아직 안 다룸·논의 중·결정·미결·결정 확인 필요 중 하나와 근거 줄을 안건 보드에 담음. 줄이 있는 안건만 모델이 결정 여부를 판정하고, 결정에는 근거 줄이 필수. AI가 낸 결정은 이후 재판정에서 바꾸지 않고, 사용자가 정한 상태를 우선함 (`docs/api/agenda-status-contract.md`) |
+| 안건별 의견·할 일 정리 | 구현, 1차 평가 완료 | 안건마다 주요 의견·근거와 할 일(담당자·기한)을 안건 보드에 담음. 의견과 할 일은 모델을 따로 부르고 그 안건의 원문 줄만 입력으로 씀. 참석자 명단은 안건 목록 요청의 선택 필드로 받아 담당자 이름을 코드로 맞춤. 사람이 고친 항목은 고정하고 근거가 달라지면 "확인 필요" 표시 (`docs/api/agenda-opinions-contract.md`, 평가 `docs/eval/agenda-items-eval-v1.md`) |
 | 주제 변경 감지·새 안건 제안 | 구현, 평가 전 | 등록된 안건과 관계없는 이야기(해당 없음)가 끊김 없이 60초 이어지면 안건 보드 `offTopic`에 새 안건 제안(제목 포함)을 담음. 무시한 뒤 180초 더 이어지면 "지금 다른 이야기" 알림. 감지는 분류 결과만 읽고, 모델은 제목을 만들 때 한 번만 부름 (`docs/api/agenda-offtopic-contract.md`) |
-| 전사 속 용어 | 구현, 합성 평가 통과, 형식 v1.0 확정, 기본 꺼짐 (백엔드·프론트가 받는 쪽을 만든 뒤 켬) | 회의 중 전사에 나온 낯선 용어와 한 줄 뜻의 목록을 안건과 상관없이 따로 보냄. 화면은 이 목록으로 전사에서 용어를 칠하고 마우스를 올리면 뜻을 보여 줌. 팀 용어집에 있는 말은 모델 없이, 없는 말은 모델로 찾아 코드가 근거를 확인함. `TRANSCRIPT_TERMS=1`일 때만 동작 (`docs/api/transcript-terms-contract.md`) |
+| 전사 속 용어 | 구현, 합성 평가 통과, 형식 v1.0 확정. 기본값은 꺼짐, 운영 환경은 켬 | 회의 중 전사에 나온 낯선 용어와 한 줄 뜻의 목록을 안건과 상관없이 따로 보냄. 화면은 이 목록으로 전사에서 용어를 칠하고 마우스를 올리면 뜻을 보여 줌. 팀 용어집에 있는 말은 모델 없이, 없는 말은 모델로 찾아 코드가 근거를 확인함. `TRANSCRIPT_TERMS=1`일 때만 동작 (`docs/api/transcript-terms-contract.md`) |
 | 미결 안건 추출 | 구현, 모델 호출 없음 | 종료 버튼을 누르면 안건 상태를 종료 확정으로 가정해 다음 회의로 넘길 후보(미결·아직 안 다룸·결정 확인 필요)와 지금까지의 논의 요약(AI-03 요약 문장)을 안건 보드 `leftover`에 담음. 종료 직전 마지막 판정(flush)을 한 번 하고, 이어서 논의하기로 거둘 수 있음 (`docs/api/agenda-leftover-contract.md`) |
 | 오늘 회의 요약 정리본 | 구현, 모델 호출 없음 | 종료 버튼을 누르면(미결 안건과 같은 시점) 안건마다 상태·판정 근거·요약 문장·의견·할 일을 묶은 정리본을 안건 보드 `todaySummary`에 담음. 새로 요약하지 않고 보드의 값을 복사해 배치만 하며 결정 문장은 만들지 않음(회의록 초안이 판정 근거로 씀) (`docs/api/agenda-today-summary-contract.md`) |
-| 회의록 초안 | 구현, 평가 전 | 회의 끝 요약(`todaySummary`)과 양식을 받아 칸마다 근거가 붙은 줄 목록을 만들고 콜백으로 돌려줌. AI 는 칸 고르기와 결정 문장 다듬기만 함. `MINUTES_DATABASE_URL`이 있을 때만 켜짐 (`minutes/README.md`, `docs/api/minutes-draft-contract.md`) |
-| 챗봇 | 미구현 | 연동 API 초안 기준 |
+| 회의록 초안 | 구현 | 회의 끝 요약(`todaySummary`)과 양식을 받아 칸마다 근거가 붙은 줄 목록을 만들고 콜백으로 돌려줌. 칸 배치, 표 채우기, 받아쓰기 오류 교정, 문장 다듬기에 모델을 쓰고 결과는 코드로 검사함. `MINUTES_DATABASE_URL`이 있을 때만 켜짐 (`minutes/README.md`, `docs/api/minutes-draft-contract.md`) |
+| 회의록 양식 가져오기 | 구현 | 양식 파일(PDF, 워드)에서 항목의 제목, 기록 방식, 표 열 개수, 머리글·바닥글을 읽음 (`docs/api/template-import-contract.md`) |
+| RAG 문서 넣기·검색·답변 | 구현 | 확정 회의록과 첨부 문서(PDF, 워드, 엑셀, 텍스트)를 나눠 pgvector에 저장하고, 검색한 근거의 번호를 붙여 답함 (`rag/README.md`) |
+| 회의 중 챗봇 | 구현 | 지난 회의록, 첨부 자료, 진행 중인 회의, 일반 지식으로 답함. 답을 나눠 보내는 스트리밍 주소도 있음 (`docs/api/rag-chat-contract.md`, `docs/api/rag-chat-stream-contract.md`) |
 
-현재 LLM은 기본값이 `echo`(모델을 부르지 않는 테스트용)이고, 실제 요약과 안건 분류는 Gemini로 시험했다.
+`LLM_PROVIDER`의 기본값은 `echo`(모델을 부르지 않는 테스트용)이고, 운영 환경은 `openai`를 쓴다. 첫 평가(`docs/eval/`의 안건 분류·안건 요약)는 Gemini로 했다.
 
 ## 폴더 구조
 
@@ -57,6 +62,9 @@ flowchart LR
 | `summary/meeting_live_summary_v2.py` | 회의 중 주기 요약 |
 | `summary/agenda_classifier.py` | 안건 자동 분류 |
 | `summary/eval_agenda.py` | 안건 분류 평가 (기본은 비용 0, 유료 호출은 옵션을 켜야 함) |
+| `summary/agenda_summarizer.py` | 안건별 요약 |
+| `summary/agenda_status.py` | 안건 상태 판정, 결정 고정, 사용자가 정한 상태 반영 |
+| `summary/agenda_opinions.py`, `summary/agenda_todos.py` | 안건별 의견 정리, 할 일 추출 |
 | `summary/agenda_offtopic.py` | 주제 변경 감지·새 안건 제안 |
 | `summary/agenda_leftover.py` | 미결 안건 추출 (종료 버튼 요청 상태, 넘길 후보 거르기. 모델을 부르지 않음) |
 | `summary/agenda_today_summary.py` | 오늘 회의 요약 정리본 조합 (안건별 묶음. 모델을 부르지 않음) |
@@ -64,10 +72,13 @@ flowchart LR
 | `summary/eval_agenda_offtopic.py` | 주제 변경 감지 평가 (오경보 확인은 비용 0, 제목 점검은 유료 옵션) |
 | `summary/eval_ragas_summary.py` | 저장한 안건 요약 결과를 ragas Faithfulness로 다시 채점 (문장별 인용 충실도, 안건별 핵심 포함). 여러 버전을 한 번에 비교. `--dry-run`은 비용 0, 채점은 유료 옵션. 의존성은 `requirements-eval.txt` |
 | `summary/input_adapter.py` | 입력 변환 (전사 줄, 안건 목록, 고친 분류) |
-| `minutes/` | 회의록 초안 (접수 주소, 대기열·작업자, 칸 배치). 설명은 `minutes/README.md` |
+| `minutes/` | 회의록 초안 (접수 주소, 대기열·작업자, 칸 배치)과 양식 가져오기. 설명은 `minutes/README.md` |
+| `rag/` | 문서 읽기·나누기·임베딩·검색, 답변, 회의 중 챗봇. 설명은 `rag/README.md` |
+| `shared/` | `rag/`와 `minutes/`가 같이 쓰는 AI 연결·콜백 코드, 개인정보 가리기. 설명은 `shared/README.md` |
 | `docs/api/input-contract.md` | **백엔드 → AI 서비스 입력 형식** (필드, 규칙, 협의 상태) |
 | `docs/api/output-contract.md` | **AI 서비스 → 백엔드 회의 중 요약 형식** |
-| `docs/api/agenda-contract.md` | **안건 목록·분류 결과·고친 분류 형식** (v0.1 초안) |
+| `docs/api/agenda-contract.md` | **안건 목록·분류 결과·고친 분류 형식** |
+| `docs/api/` 나머지 | 안건 보드의 각 칸, 회의록 초안, 양식 가져오기, 챗봇, 전사 속 용어 형식 |
 | `docs/eval/` | 평가 결과 |
 | `examples/api/` | 입력·출력 형식 예시 JSON |
 | `Dockerfile`, `requirements.txt`, `.env.example` | 실행·배포용 |
@@ -77,7 +88,7 @@ flowchart LR
 ### 백엔드
 
 - 입력 형식은 `docs/api/input-contract.md`를 기준으로 한다. 예시는 `examples/api/`에 있다.
-- 현재 받는 주소는 임시이다.
+- 받는 주소는 아래와 같다.
 
 | 용도 | 주소 |
 |---|---|
@@ -92,6 +103,13 @@ flowchart LR
 | 사용자가 정한 결정할 사항 상태 | `POST /internal/meetings/{meetingId}/status-edits` |
 | 새 안건 제안을 무시했다는 알림 | `POST /internal/meetings/{meetingId}/off-topic-actions` |
 | 종료 버튼·이어서 논의하기 알림 | `POST /internal/meetings/{meetingId}/end-requests` |
+| 회의록 초안 요청 | `POST /internal/minutes/drafts` |
+| 회의록 양식 가져오기 | `POST /internal/minutes/template-imports` |
+| RAG 문서 넣기 | `POST /internal/rag/documents` |
+| RAG 문서 상태 조회·지우기 | `GET`, `DELETE /internal/rag/documents/{sourceType}/{docId}` |
+| 워크스페이스 문서 전체 지우기 | `DELETE /internal/rag/workspaces/{workspaceId}` |
+| RAG 답변 | `POST /internal/rag/answer` |
+| 회의 중 챗봇 (한 번에, 스트리밍) | `POST /internal/rag/chat`, `POST /internal/rag/chat/stream` |
 | 상태 확인 | `GET /health` |
 
 - 응답 (자세한 내용은 입력 형식 문서 7장)
@@ -172,7 +190,9 @@ flowchart LR
 | `LLM_REASONING_EFFORT_TRANSCRIPT_TERMS` | 용어 후보 찾기 모델의 추론 강도. 켤 때 `low`로 넣음(평가한 설정, `docs/eval/transcript-terms-eval-v1.md`). 비우면 모델 기본값 | 모델 기본값 |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | 토큰 지표를 OTLP(HTTP)로도 보낼 주소 | 없음 |
 | `LOG_LEVEL` | 로그 수준 | `INFO` |
-| `GEMINI_API_KEY` | `LLM_PROVIDER=gemini`일 때 필요. 없으면 `503` | 없음 |
+| `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` | `LLM_PROVIDER`에 맞는 키가 필요. 없으면 `503` | 없음 |
+
+회의록 초안(`MINUTES_*`)과 RAG(`RAG_*`)의 환경변수는 `minutes/README.md`, `rag/README.md`에 있다.
 
 ### 로그와 개인정보
 
@@ -237,8 +257,8 @@ curl localhost:8000/metrics
 
 ## 브랜치와 PR 규칙
 
-- `main`: `.gitignore`만 둔다.
-- `develop`: 작업 기준 브랜치.
+- `main`: 정식 릴리스 브랜치. `develop`을 머지하면 정식 버전이 만들어진다.
+- `develop`: 작업 기준 브랜치. 머지하면 검증 이미지와 사전 릴리스가 만들어진다.
 - `feature/*`: 기능 단위로 만들고 `develop`으로 PR을 올린다.
 - 커밋 메시지는 `feat:`, `fix:`, `docs:` 접두사에 명사형·평서체로 쓴다.
 
